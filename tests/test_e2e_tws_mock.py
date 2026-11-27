@@ -46,6 +46,7 @@ from fundconnect_bot.execution.broker import IbAsyncBrokerAdapter, OrderSpec
 from fundconnect_bot.execution.policy import (
     ActionCode,
     apply_cash_cap_to_buys,
+    execute_fx_rebalance_only,
     execute_market_rebalance,
 )
 from fundconnect_bot.strategies.composite import (
@@ -2091,6 +2092,762 @@ def test_e2e_ib_gateway_103x_ledger_cash_tags_and_fxconv_idealpro_fallback(
         cash_after = adapter.get_cash()
         assert cash_after["HKD"].total_cash == pytest.approx(2_339_850.0)
         assert cash_after["HKD"].settled_cash == pytest.approx(0.0)
+
+
+# ---------------------------------------------------------------------------
+# 6. BoB #1 Bidirectional USD <-> HKD Auto-FX, Zero-Margin Guards & fx-rebalance CLI
+# ---------------------------------------------------------------------------
+def _make_bob1_plan(
+    *,
+    targets: list[PlanTarget],
+    us_macro_w: str = "0.40000000",
+    us_sqm_w: str = "0.40000000",
+    hk_etf_w: str = "0.10000000",
+    hk_bc_w: str = "0.10000000",
+    shy_overflow_w: str | None = None,
+    us_session: date = date(2026, 11, 20),
+    hk_session: date = date(2026, 11, 20),
+) -> WeeklyPlan:
+    sw: dict[str, str] = {
+        "us_macro_allweather_v4": us_macro_w,
+        "us_sector_quality_mom_v2": us_sqm_w,
+        "hk_etf_southbound_rot_v2": hk_etf_w,
+        "hk_southbound_bluechip_v2": hk_bc_w,
+    }
+    if shy_overflow_w is not None:
+        sw["shy_overflow"] = shy_overflow_w
+    draft = WeeklyPlan(
+        schema_id="fundconnect-ibkr-plan/v1",
+        generated_at_utc="2026-11-20T01:15:00+00:00",
+        asof_date=date(2026, 11, 19),
+        scheduled_monday=date(2026, 11, 20),
+        us_execution_session=us_session,
+        us_deferred_holiday=False,
+        us_open_hkt="2026-11-20T22:30:00+08:00",
+        hk_execution_session=hk_session,
+        hk_deferred_holiday=False,
+        sleeve_weights=sw,
+        defensive_fallbacks={"US": US_DEFENSIVE_SYMBOL, "HK": HK_DEFENSIVE_SYMBOL},
+        defensive_ref_closes={US_DEFENSIVE_SYMBOL: "100.00", HK_DEFENSIVE_SYMBOL: "1200.00"},
+        targets=tuple(targets),
+        sleeve_diagnostics={"bob1_portfolio_allocator": {"mode": "hrp_strategic", "action": "REBALANCED"}},
+        provenance_digests={"mock": "1" * 64},
+        summary={
+            "strategy_profile": "bob1",
+            "allocator_mode": "hrp_strategic",
+            "target_instrument_count": str(len(targets)),
+        },
+    )
+    payload = draft.to_dict()
+    return WeeklyPlan(**{**draft.__dict__, "plan_sha256": str(payload["plan_sha256"])})
+
+
+def test_e2e_bob1_hk_rebalance_hkd_to_usd_idealpro_fallback_after_fxconv_error_200(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    """Bidirectional `HKD -> USD` (`BUY USD.HKD` on `IDEALPRO` fallback after `FXCONV` Error 200)
+    inside `HK` rebalance CLI with `--auto-fx-rebalance --allow-fx-convert`.
+    """
+    plan = _make_bob1_plan(
+        us_macro_w="0.40000000",
+        us_sqm_w="0.40000000",
+        hk_etf_w="0.10000000",
+        hk_bc_w="0.10000000",
+        targets=[
+            PlanTarget(
+                symbol="SHY.US",
+                ibkr_symbol="SHY",
+                market="US",
+                exchange="SMART",
+                currency="USD",
+                asset_class="etf",
+                portfolio_weight=Decimal("0.78000000"),
+                sleeve_contributions={"us_macro_allweather_v4": "0.78000000"},
+                ref_close=Decimal("100.00"),
+                lot_size=1,
+                defensive_fallback="SHY.US",
+                is_defensive_fallback=True,
+            ),
+            PlanTarget(
+                symbol="3053.HK",
+                ibkr_symbol="3053",
+                market="HK",
+                exchange="SEHK",
+                currency="HKD",
+                asset_class="etf",
+                portfolio_weight=Decimal("0.09000000"),
+                sleeve_contributions={"hk_etf_southbound_rot_v2": "0.09000000"},
+                ref_close=Decimal("1200.00"),
+                lot_size=1,
+                defensive_fallback="3053.HK",
+                is_defensive_fallback=True,
+            ),
+            PlanTarget(
+                symbol="0002.HK",
+                ibkr_symbol="2",
+                market="HK",
+                exchange="SEHK",
+                currency="HKD",
+                asset_class="stock",
+                portfolio_weight=Decimal("0.08000000"),
+                sleeve_contributions={"hk_southbound_bluechip_v2": "0.08000000"},
+                ref_close=Decimal("80.00"),
+                lot_size=500,
+                defensive_fallback="3053.HK",
+                is_defensive_fallback=False,
+            ),
+        ],
+    )
+    plan_path = save_weekly_plan(plan, tmp_path / "plan_bob1.json")
+    state_dir = tmp_path / "state"
+
+    # Account starts 50% USD ($500k) / 50% HKD (HK$3.9001M ~= $500k) vs 80% US / 20% HK target
+    server = FakeTwsServer(
+        base_currency="USD",
+        account_type="MARGIN",
+        usd_cash=500_000.0,
+        usd_settled_cash=500_000.0,
+        hkd_cash=3_900_100.0,
+        hkd_settled_cash=3_900_100.0,
+        usdhkd_bid=7.8000,
+        usdhkd_ask=7.8004,
+        reject_fxconv=True,
+        emit_ledger_cash_tags=True,
+        fill_mode="CROSS_SPREAD",
+    )
+    server.set_quote("3053.HK", bid=1199.95, ask=1200.05, close=1200.00)
+    server.set_quote("0002.HK", bid=79.95, ask=80.05, close=80.00)
+    server.set_quote("SHY.US", bid=99.99, ask=100.01, close=100.00)
+    _install_fake_ib(monkeypatch, server)
+
+    rc = cli_main(
+        [
+            "execute",
+            "--plan",
+            str(plan_path),
+            "--market",
+            "HK",
+            "--auto-fx-rebalance",
+            "--allow-fx-convert",
+            "--live",
+            "--state-dir",
+            str(state_dir),
+        ]
+    )
+    assert rc == 0
+    out_md = capsys.readouterr().out
+    assert "跨币种自动换汇" in out_md
+    assert "HKD -> USD" in out_md
+
+    # FXCONV failed with Error 200 -> cleanly fell back to IDEALPRO BUY USD.HKD (~$300,000 USD)
+    assert any(e.error_code == 200 and "FXCONV" in e.message for e in server.errors)
+    cash_orders = [r for r in server.orders if getattr(r.contract, "secType", "") == "CASH"]
+    assert len(cash_orders) == 1
+    assert cash_orders[0].contract.exchange == "IDEALPRO"
+    assert cash_orders[0].order.action == "BUY"
+    assert server.virtual_fx_usd_position == pytest.approx(300_000.0, abs=10.0)
+    assert "3053.HK" in server.holdings and "0002.HK" in server.holdings
+    assert server.holdings["0002.HK"].quantity % 500 == 0
+
+    # IDEALPRO virtual FX position must NOT leak into stock positions
+    with IbAsyncBrokerAdapter() as adapter:
+        pos = adapter.get_positions()
+        assert set(pos) == {"3053.HK", "0002.HK"}
+
+    # Day 0: USD CashBalance reflects +$300k, while USD SettledCash stays $500k until T+2!
+    assert server.cash_balance["USD"] == pytest.approx(800_000.0, abs=10.0)
+    assert server.settled_cash("USD") == pytest.approx(500_000.0, abs=1.0)
+    assert server.settled_cash("HKD") >= 0.0
+
+    for day_step in range(1, 5):
+        server.advance_settlement_days(1)
+        assert server.settled_cash("USD") >= 0.0
+        assert server.settled_cash("HKD") >= 0.0
+        if day_step >= 2:
+            assert server.settled_cash("USD") == pytest.approx(800_000.0, abs=10.0)
+
+
+def test_e2e_bob1_zero_margin_hkd_fx_guard_blocks_fx_and_reserves_hkd(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """`ZERO_MARGIN_HKD_FX_GUARD` blocks `HKD -> USD` FX and reserves HKD from Phase B HK buys
+    when settled HKD is insufficient (even when Margin `AvailableFunds` & unsettled HKD are huge).
+    """
+    plan = _make_bob1_plan(
+        us_macro_w="0.40000000",
+        us_sqm_w="0.40000000",
+        hk_etf_w="0.10000000",
+        hk_bc_w="0.10000000",
+        targets=[
+            PlanTarget(
+                symbol="3053.HK",
+                ibkr_symbol="3053",
+                market="HK",
+                exchange="SEHK",
+                currency="HKD",
+                asset_class="etf",
+                portfolio_weight=Decimal("0.09000000"),
+                sleeve_contributions={"hk_etf_southbound_rot_v2": "0.09000000"},
+                ref_close=Decimal("1200.00"),
+                lot_size=1,
+                defensive_fallback="3053.HK",
+                is_defensive_fallback=True,
+            ),
+            PlanTarget(
+                symbol="0002.HK",
+                ibkr_symbol="2",
+                market="HK",
+                exchange="SEHK",
+                currency="HKD",
+                asset_class="stock",
+                portfolio_weight=Decimal("0.08000000"),
+                sleeve_contributions={"hk_southbound_bluechip_v2": "0.08000000"},
+                ref_close=Decimal("80.00"),
+                lot_size=500,
+                defensive_fallback="3053.HK",
+                is_defensive_fallback=False,
+            ),
+        ],
+    )
+    server = FakeTwsServer(
+        base_currency="USD",
+        account_type="MARGIN",
+        usd_cash=500_000.0,
+        usd_settled_cash=500_000.0,
+        hkd_cash=200_000.0,
+        hkd_settled_cash=200_000.0,
+        usdhkd_bid=7.8000,
+        usdhkd_ask=7.8004,
+    )
+    # Inject HK$3.7M unsettled HKD arriving at day=3 so total HKD equity is ~$500k (needs ~$300k FX),
+    # while settled HKD is only HK$200k (< HK$2.34M needed).
+    server.cash_balance["HKD"] += 3_700_000.0
+    server.settlement_ledger.append(
+        SettlementEntry(settle_day=3, currency="HKD", amount=3_700_000.0, description="unsettled_hkd_d3")
+    )
+    server.set_quote("3053.HK", bid=1199.95, ask=1200.05, close=1200.00)
+    server.set_quote("0002.HK", bid=79.95, ask=80.05, close=80.00)
+    _install_fake_ib(monkeypatch, server)
+
+    with IbAsyncBrokerAdapter() as adapter:
+        rep = execute_market_rebalance(
+            plan,
+            adapter,
+            market="HK",
+            dry_run=False,
+            auto_fx_rebalance=True,
+            allow_fx_convert=True,
+            config=ExecutionPolicyConfig(poll_interval_sec=0.0),
+        )
+
+    assert rep.fx_report is None
+    assert any("ZERO_MARGIN_FX_GUARD" in al for al in rep.alerts)
+    assert len(server.orders) == 0  # Neither CASH FX order nor Phase B HK buys submitted!
+    assert rep.spendable_cash_before_buys == pytest.approx(0.0)
+    assert len(rep.phase_b_fills) == 0
+    for _ in range(4):
+        assert server.settled_cash("HKD") >= 0.0
+        server.advance_settlement_days(1)
+
+
+def test_e2e_bob1_l2_b1_unsettled_t2_usd_from_hkd_fx_isolated_from_t1_us_buys(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """`L2-B1`: Unsettled `T+2` USD from `HKD -> USD` FX is strictly isolated from `T+1` US buys
+    under `auto_fx_rebalance=True` (while same-session `T+1` US sell proceeds still fund buys).
+    """
+    plan = _make_bob1_plan(
+        us_macro_w="0.40000000",
+        us_sqm_w="0.40000000",
+        hk_etf_w="0.10000000",
+        hk_bc_w="0.10000000",
+        targets=[
+            PlanTarget(
+                symbol="AAPL.US",
+                ibkr_symbol="AAPL",
+                market="US",
+                exchange="SMART",
+                currency="USD",
+                asset_class="stock",
+                portfolio_weight=Decimal("0.40000000"),
+                sleeve_contributions={"us_sector_quality_mom_v2": "0.40000000"},
+                ref_close=Decimal("100.00"),
+                lot_size=1,
+                defensive_fallback="SHY.US",
+                is_defensive_fallback=False,
+            ),
+            PlanTarget(
+                symbol="SHY.US",
+                ibkr_symbol="SHY",
+                market="US",
+                exchange="SMART",
+                currency="USD",
+                asset_class="etf",
+                portfolio_weight=Decimal("0.38000000"),
+                sleeve_contributions={"us_macro_allweather_v4": "0.38000000"},
+                ref_close=Decimal("100.00"),
+                lot_size=1,
+                defensive_fallback="SHY.US",
+                is_defensive_fallback=True,
+            ),
+        ],
+    )
+    server = FakeTwsServer(
+        base_currency="USD",
+        account_type="MARGIN",
+        usd_cash=100_000.0,
+        usd_settled_cash=100_000.0,
+        hkd_cash=2_340_000.0,
+        hkd_settled_cash=2_340_000.0,
+        usdhkd_bid=7.8000,
+        usdhkd_ask=7.8004,
+        fill_mode="CROSS_SPREAD",
+    )
+    # 1,000 sh SGOV.US ($100k) sells in Phase A (T+1 day=1), while $200k HKD->USD FX settles T+2 (day=2)!
+    server.set_position("SGOV.US", 1_000, 100.00, 100.00)
+    server.set_quote("SGOV.US", bid=99.99, ask=100.01, close=100.00)
+    server.set_quote("AAPL.US", bid=99.99, ask=100.01, close=100.00)
+    server.set_quote("SHY.US", bid=99.99, ask=100.01, close=100.00)
+    _install_fake_ib(monkeypatch, server)
+
+    cfg = ExecutionPolicyConfig(poll_interval_sec=0.0)
+    with IbAsyncBrokerAdapter() as adapter:
+        fx_rep = adapter.convert_hkd_to_usd(200_000.0, dry_run=False)
+        assert fx_rep.status == "Filled"
+        assert server.cash_balance["USD"] == pytest.approx(300_000.0)
+        assert server.settled_cash("USD") == pytest.approx(100_000.0)
+
+        rep_us = execute_market_rebalance(
+            plan,
+            adapter,
+            market="US",
+            dry_run=False,
+            auto_fx_rebalance=True,
+            allow_fx_convert=False,
+            config=cfg,
+        )
+
+    assert len(rep_us.phase_a_fills) == 1 and rep_us.phase_a_fills[0].status == "FILLED"
+    # Spendable USD MUST be capped to ~$200k ($100k settled + ~$100k T+1 SGOV sell),
+    # strictly isolating the $200k unsettled T+2 HKD->USD FX proceeds!
+    assert 199_000.0 < rep_us.spendable_cash_before_buys < 200_500.0
+    assert server.clearing_balance_on_day("USD", 1) >= 0.0  # Zero 1-day margin interest at T+1!
+    for day_step in range(3):
+        assert server.settled_cash("USD") >= 0.0
+        assert server.settled_cash("HKD") >= 0.0
+        server.advance_settlement_days(1)
+        if day_step == 1:
+            # After T+2 (day=2), the $200k FX proceeds settle cleanly!
+            assert server.settled_cash("USD") >= 200_000.0
+
+
+def test_e2e_bob1_hkd_to_usd_crash_before_phase_b_retry_idempotency(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Crash during Phase B HK buys after `HKD -> USD` FX fills must NOT submit duplicate FX orders."""
+    plan = _make_bob1_plan(
+        us_macro_w="0.40000000",
+        us_sqm_w="0.40000000",
+        hk_etf_w="0.10000000",
+        hk_bc_w="0.10000000",
+        targets=[
+            PlanTarget(
+                symbol="0002.HK",
+                ibkr_symbol="2",
+                market="HK",
+                exchange="SEHK",
+                currency="HKD",
+                asset_class="stock",
+                portfolio_weight=Decimal("0.15000000"),
+                sleeve_contributions={"hk_southbound_bluechip_v2": "0.15000000"},
+                ref_close=Decimal("80.00"),
+                lot_size=500,
+                defensive_fallback="3053.HK",
+                is_defensive_fallback=False,
+            ),
+        ],
+    )
+    server = FakeTwsServer(
+        base_currency="USD",
+        usd_cash=500_000.0,
+        usd_settled_cash=500_000.0,
+        hkd_cash=3_900_000.0,
+        hkd_settled_cash=3_900_000.0,
+        usdhkd_bid=7.8000,
+        usdhkd_ask=7.8004,
+        fill_mode="CROSS_SPREAD",
+    )
+    # 0002.HK rests working at 80.05 (< ask 80.20) and drops socket on poll!
+    server.set_quote("0002.HK", bid=79.80, ask=80.20, close=80.00)
+    server.set_quote("3053.HK", bid=1199.95, ask=1200.05, close=1200.00)
+    server.set_order_script("0002.HK", OrderScript(disconnect_on_poll=True))
+    _install_fake_ib(monkeypatch, server)
+
+    state_dir = tmp_path / "state"
+    with pytest.raises(ConnectionError, match="Simulated TWS socket drop"), IbAsyncBrokerAdapter(
+        IbkrConnectionConfig(client_id=26)
+    ) as adapter1:
+        execute_market_rebalance(
+            plan,
+            adapter1,
+            market="HK",
+            dry_run=False,
+            auto_fx_rebalance=True,
+            allow_fx_convert=True,
+            state_dir=state_dir,
+            config=ExecutionPolicyConfig(poll_interval_sec=1.0),
+        )
+
+    cash_orders_after_crash = [
+        r for r in server.orders if getattr(r.contract, "secType", "") == "CASH"
+    ]
+    assert len(cash_orders_after_crash) == 1
+    usd_after_crash = server.cash_balance["USD"]
+    assert usd_after_crash > 790_000.0
+    total_orders_after_crash = len(server.orders)
+
+    # Reconnect on failover clientId=27: live server already reflects filled FX + open 0002.HK order!
+    with IbAsyncBrokerAdapter(IbkrConnectionConfig(client_id=27)) as adapter2:
+        rep2 = execute_market_rebalance(
+            plan,
+            adapter2,
+            market="HK",
+            dry_run=False,
+            auto_fx_rebalance=True,
+            allow_fx_convert=True,
+            state_dir=state_dir,
+            config=ExecutionPolicyConfig(poll_interval_sec=0.1),
+        )
+
+    assert rep2.fx_report is None
+    assert len(server.orders) == total_orders_after_crash
+    assert server.cash_balance["USD"] == pytest.approx(usd_after_crash)
+
+    # Even if broker cash snapshot still shows stale pre-FX HKD excess, pre-Phase-B ExecutionState
+    # checkpoint MUST block duplicate FX and return ALREADY_COMPLETED!
+    server.cash_balance["USD"] = 500_000.0
+    server._cleared_cash["USD"] = 500_000.0
+    server.cash_balance["HKD"] = 3_900_000.0
+    server._cleared_cash["HKD"] = 3_900_000.0
+    with IbAsyncBrokerAdapter(IbkrConnectionConfig(client_id=28)) as adapter3:
+        rep3 = execute_market_rebalance(
+            plan,
+            adapter3,
+            market="HK",
+            dry_run=False,
+            auto_fx_rebalance=True,
+            allow_fx_convert=True,
+            state_dir=state_dir,
+            config=ExecutionPolicyConfig(poll_interval_sec=0.1),
+        )
+    assert rep3.fx_report is not None and rep3.fx_report.status == "ALREADY_COMPLETED"
+    assert len(server.orders) == total_orders_after_crash
+
+
+def test_e2e_cli_fx_rebalance_only_bidirectional_and_shared_idempotency(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    """Standalone `fx-rebalance` CLI (`execute_fx_rebalance_only`) works in both `USD -> HKD` and
+    `HKD -> USD` directions, enforces zero-margin settled guards, and shares `ExecutionState`
+    idempotency with `execute --auto-fx-rebalance`.
+    """
+    # Part A: USD -> HKD (50% US / 50% HK target, account holds $800k USD + HK$1.56M ~= $200k)
+    plan_usd_to_hkd = _make_bob1_plan(
+        us_macro_w="0.25000000",
+        us_sqm_w="0.25000000",
+        hk_etf_w="0.25000000",
+        hk_bc_w="0.25000000",
+        targets=[
+            PlanTarget(
+                symbol="SHY.US",
+                ibkr_symbol="SHY",
+                market="US",
+                exchange="SMART",
+                currency="USD",
+                asset_class="etf",
+                portfolio_weight=Decimal("0.48000000"),
+                sleeve_contributions={"us_macro_allweather_v4": "0.48000000"},
+                ref_close=Decimal("100.00"),
+                lot_size=1,
+                defensive_fallback="SHY.US",
+                is_defensive_fallback=True,
+            ),
+        ],
+    )
+    path_a = save_weekly_plan(plan_usd_to_hkd, tmp_path / "plan_u2h.json")
+    state_a = tmp_path / "state_a"
+
+    srv_a = FakeTwsServer(
+        base_currency="USD",
+        usd_cash=800_000.0,
+        usd_settled_cash=800_000.0,
+        hkd_cash=1_560_040.0,
+        hkd_settled_cash=1_560_040.0,
+        usdhkd_bid=7.8000,
+        usdhkd_ask=7.8004,
+    )
+    srv_a.set_quote("SHY.US", bid=99.99, ask=100.01, close=100.00)
+    _install_fake_ib(monkeypatch, srv_a)
+
+    # Dry-run submits 0 orders
+    assert (
+        cli_main(
+            [
+                "fx-rebalance",
+                "--plan",
+                str(path_a),
+                "--market",
+                "auto",
+                "--dry-run",
+                "--state-dir",
+                str(state_a),
+            ]
+        )
+        == 0
+    )
+    out_dry = capsys.readouterr().out
+    assert "USD_TO_HKD" in out_dry
+    assert len(srv_a.orders) == 0
+
+    # Live run submits exact 1 SELL USD.HKD (~$300k) and persists shared US ExecutionState
+    assert (
+        cli_main(
+            [
+                "fx-rebalance",
+                "--plan",
+                str(path_a),
+                "--market",
+                "auto",
+                "--live",
+                "--state-dir",
+                str(state_a),
+            ]
+        )
+        == 0
+    )
+    out_live_a = capsys.readouterr().out
+    assert "USD -> HKD" in out_live_a
+    assert len(srv_a.orders) == 1
+    assert srv_a.orders[0].order.action == "SELL"
+    assert srv_a.cash_balance["USD"] == pytest.approx(500_000.0, abs=10.0)
+
+    # Re-running fx-rebalance OR execute --auto-fx-rebalance skips duplicate FX cleanly
+    srv_a.cash_balance["USD"] = 800_000.0
+    srv_a._cleared_cash["USD"] = 800_000.0
+    srv_a.cash_balance["HKD"] = 1_560_040.0
+    srv_a._cleared_cash["HKD"] = 1_560_040.0
+    with IbAsyncBrokerAdapter() as adapter_a:
+        rep_dup = execute_fx_rebalance_only(
+            plan_usd_to_hkd, adapter_a, market="auto" if False else None, dry_run=False, state_dir=state_a
+        )
+        assert rep_dup.fx_report is not None and rep_dup.fx_report.status == "ALREADY_COMPLETED"
+        assert len(srv_a.orders) == 1
+
+    # Part B: HKD -> USD (80% US / 20% HK target, account holds $500k USD + HK$3.90M ~= $500k)
+    plan_hkd_to_usd = _make_bob1_plan(
+        us_macro_w="0.40000000",
+        us_sqm_w="0.40000000",
+        hk_etf_w="0.10000000",
+        hk_bc_w="0.10000000",
+        targets=[],
+    )
+    path_b = save_weekly_plan(plan_hkd_to_usd, tmp_path / "plan_h2u.json")
+    state_b = tmp_path / "state_b"
+
+    # Unsettled HKD blocked by ZERO_MARGIN_FX_GUARD
+    srv_unsettled = FakeTwsServer(
+        base_currency="USD",
+        usd_cash=500_000.0,
+        usd_settled_cash=500_000.0,
+        hkd_cash=3_900_100.0,
+        hkd_settled_cash=0.0,
+        usdhkd_bid=7.8000,
+        usdhkd_ask=7.8004,
+    )
+    _install_fake_ib(monkeypatch, srv_unsettled)
+    assert (
+        cli_main(
+            [
+                "fx-rebalance",
+                "--plan",
+                str(path_b),
+                "--market",
+                "HK",
+                "--live",
+                "--state-dir",
+                str(state_b),
+            ]
+        )
+        == 0
+    )
+    out_guard = capsys.readouterr().out
+    assert "ZERO_MARGIN_FX_GUARD" in out_guard
+    assert len(srv_unsettled.orders) == 0
+
+    # Settled HKD executes BUY USD.HKD cleanly and is idempotent on rerun
+    srv_b = FakeTwsServer(
+        base_currency="USD",
+        usd_cash=500_000.0,
+        usd_settled_cash=500_000.0,
+        hkd_cash=3_900_100.0,
+        hkd_settled_cash=3_900_100.0,
+        usdhkd_bid=7.8000,
+        usdhkd_ask=7.8004,
+    )
+    _install_fake_ib(monkeypatch, srv_b)
+    assert (
+        cli_main(
+            [
+                "fx-rebalance",
+                "--plan",
+                str(path_b),
+                "--market",
+                "HK",
+                "--live",
+                "--state-dir",
+                str(state_b),
+            ]
+        )
+        == 0
+    )
+    out_live_b = capsys.readouterr().out
+    assert "HKD_TO_USD" in out_live_b
+    assert "HKD -> USD" in out_live_b
+    assert len(srv_b.orders) == 1
+    assert srv_b.orders[0].order.action == "BUY"
+    assert srv_b.cash_balance["USD"] == pytest.approx(800_000.0, abs=10.0)
+    assert srv_b.settled_cash("HKD") >= 0.0
+
+
+def test_e2e_r_fx_1_usd_to_hkd_rounding_and_fee_buffer_guard(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Regression (`R-FX-1`): `USD -> HKD` `ZERO_MARGIN_FX_GUARD` accounts for `round(fx_usd)` and
+    IBKR's FX commission buffer across `MARGIN` and `CASH` accounts (`execute_fx_rebalance_only`,
+    `execute_market_rebalance(..., auto_fx_rebalance=True)`, and legacy `bootstrap_fx_usd`).
+    """
+    plan = _make_bob1_plan(
+        us_macro_w="0.25000000",
+        us_sqm_w="0.25000000",
+        hk_etf_w="0.25000000",
+        hk_bc_w="0.25000000",
+        targets=[
+            PlanTarget(
+                symbol="SHY.US",
+                ibkr_symbol="SHY",
+                market="US",
+                exchange="SMART",
+                currency="USD",
+                asset_class="etf",
+                portfolio_weight=Decimal("0.60000000"),
+                sleeve_contributions={"us_macro_allweather_v4": "0.60000000"},
+                ref_close=Decimal("100.00"),
+                lot_size=1,
+                defensive_fallback="SHY.US",
+                is_defensive_fallback=True,
+            ),
+        ],
+    )
+    cfg = ExecutionPolicyConfig(poll_interval_sec=0.0)
+
+    def _make_server(
+        *,
+        account_type: str,
+        usd_cash: float,
+        hkd_cash: float,
+    ) -> FakeTwsServer:
+        srv = FakeTwsServer(
+            base_currency="USD",
+            account_type="CASH" if account_type == "CASH" else "MARGIN",
+            usd_cash=usd_cash,
+            usd_settled_cash=usd_cash,
+            hkd_cash=hkd_cash,
+            hkd_settled_cash=hkd_cash,
+            usdhkd_bid=7.8000,
+            usdhkd_ask=7.8000,
+        )
+        srv.set_position("SHY.US", 500, 100.00, 100.00)
+        srv.set_quote("SHY.US", bid=99.99, ask=100.01, close=100.00)
+        return srv
+
+    # 1. Exact R-FX-1 witness: usd_to_hkd_need == 25_000.60 (round -> 25_001) with settled USD == 25_000.60
+    #    AND boundary usd_cash == 25_001.00 (covers round(25000.60) but NOT FX fee buffer 25_013.50)
+    for acct_type in ("MARGIN", "CASH"):
+        for usd_bal, hkd_bal in ((25_000.60, 194_995.32), (25_001.00, 194_998.44)):
+            srv = _make_server(account_type=acct_type, usd_cash=usd_bal, hkd_cash=hkd_bal)
+            _install_fake_ib(monkeypatch, srv)
+            with IbAsyncBrokerAdapter() as adapter:
+                fx_only = execute_fx_rebalance_only(
+                    plan, adapter, market="US", dry_run=False, config=cfg
+                )
+                assert fx_only.direction == "USD_TO_HKD"
+                assert fx_only.requested_usd == pytest.approx(25_000.60)
+                assert fx_only.fx_report is None
+                assert any("ZERO_MARGIN_FX_GUARD" in al for al in fx_only.alerts)
+                assert len(srv.orders) == 0
+                assert len(srv.errors) == 0
+                assert srv.settled_cash("USD") == pytest.approx(usd_bal)
+
+                rep_us = execute_market_rebalance(
+                    plan,
+                    adapter,
+                    market="US",
+                    dry_run=False,
+                    auto_fx_rebalance=True,
+                    allow_fx_convert=True,
+                    config=cfg,
+                )
+                assert rep_us.fx_report is None
+                assert any("ZERO_MARGIN_FX_GUARD" in al for al in rep_us.alerts)
+                assert rep_us.spendable_cash_before_buys == pytest.approx(0.0)
+                assert len(rep_us.phase_b_fills) == 0
+                assert len(srv.orders) == 0
+                assert len(srv.errors) == 0
+                assert srv.settled_cash("USD") == pytest.approx(usd_bal)
+
+    # 2. Legacy bootstrap_fx_usd=25_000.60 with settled USD == 25_000.60 closes .50..99 rounding overdraft
+    srv_boot = _make_server(account_type="CASH", usd_cash=25_000.60, hkd_cash=194_995.32)
+    _install_fake_ib(monkeypatch, srv_boot)
+    with IbAsyncBrokerAdapter() as adapter:
+        rep_boot = execute_market_rebalance(
+            plan,
+            adapter,
+            market="US",
+            dry_run=False,
+            bootstrap_fx_usd=25_000.60,
+            allow_fx_convert=True,
+            config=cfg,
+        )
+    assert rep_boot.fx_report is None
+    assert any("ZERO_MARGIN_FX_GUARD" in al for al in rep_boot.alerts)
+    assert len(srv_boot.orders) == 0
+    assert len(srv_boot.errors) == 0
+
+    # 3. Passing boundary (settled USD == 25_020.00 >= 25_013.50 needed) fills 25_001 USD cleanly
+    for acct_type in ("MARGIN", "CASH"):
+        srv_ok = _make_server(account_type=acct_type, usd_cash=25_020.00, hkd_cash=195_146.64)
+        _install_fake_ib(monkeypatch, srv_ok)
+        with IbAsyncBrokerAdapter() as adapter:
+            fx_ok = execute_fx_rebalance_only(
+                plan, adapter, market="US", dry_run=False, config=cfg
+            )
+        assert fx_ok.direction == "USD_TO_HKD"
+        assert fx_ok.requested_usd == pytest.approx(25_000.60)
+        assert fx_ok.fx_report is not None and fx_ok.fx_report.status == "Filled"
+        assert fx_ok.fx_report.sell_amount == 25_001
+        assert len(srv_ok.orders) == 1
+        assert len(srv_ok.errors) == 0
+        for _ in range(3):
+            assert srv_ok.settled_cash("USD") >= 19.0 - 1e-6
+            assert srv_ok.settled_cash("HKD") >= 0.0
+            srv_ok.advance_settlement_days(1)
+
+
 
 
 

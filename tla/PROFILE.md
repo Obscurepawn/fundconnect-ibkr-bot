@@ -25,11 +25,14 @@ Mechanically verify the gap-protected sizing, HKEX microstructure rounding, IBKR
   - Sequential or retrying CLI invocations (Mon–Wed `--enforce-session-date` timers, crash restarts, or failover `--client-id` runs) plus manual TWS desktop orders (`clientId = 0`) share the same IBKR account state (`portfolio()`, `accountValues()`, open orders on TWS) and the local JSON state file `state/execution_state_<YYYYMMDD>_<US|HK>.json`.
 
 ## Subsystem map
-1. **`execution / ibkr_rebalance` (`tla/execution_models/ibkr_rebalance/`)** — 4-level verification ladder:
+1. **`execution / ibkr_rebalance` (`tla/execution_models/ibkr_rebalance/`)** — 5-level verification ladder:
    - `L0_gap_sizing_and_hkex`: 6-tier gap sizing, defensive redirection conservation, HKEX Spread Table tick rounding, board-lot slicing, and deterministic Phase A -> Phase B ordering.
    - `L1_tws_walk_limit_and_races`: `IbAsyncBrokerAdapter` + `_execute_orders_with_walk` interacting with async TWS `OrderStatus` transitions, `get_quotes()` event-loop callbacks, `DoneStates` `AssertionError` / `Error 104` modify races, and `Error 110`/`201` -> `Inactive`.
-   - `L2_two_phase_cash_settlement`: Two-phase cash accounting, `USD` (`T+1`) vs `HKD` (`T+2` SEHK, `T+2` FX) `CashBalance` / `SettledCash` / `AvailableFunds`, `IDEALPRO` vs `FXCONV` Virtual FX Positions, and zero-margin-loan guarantees.
+   - `L2_two_phase_cash_settlement`: Two-phase cash accounting, `USD` (`T+1`) vs `HKD` (`T+2` SEHK, `T+2` FX) `CashBalance` / `SettledCash` / `AvailableFunds`, `IDEALPRO` vs `FXCONV` Virtual FX Positions, and zero-margin-loan guarantees (one-way bootstrap path).
    - `L3_crash_retry_idempotency`: Crash/retry persistence via `ExecutionState.completed_intents`, cross-`clientId` `reqOpenOrders()` vs `reqAllOpenOrders()`, cancelled `WORKING`/`PARTIAL` intents, cash-cap-scaled `intent_id` reuse, and `--allow-fx-convert` retry idempotency.
+   - `L4_bidirectional_fx_and_settlement`: Bidirectional `USD <-> HKD` auto-FX (`execute_market_rebalance(..., auto_fx_rebalance=True)` & `execute_fx_rebalance_only(...)`), `min_fx_rebalance_usd` deadband, `FXCONV -> IDEALPRO` fallback + Virtual FX exclusion, `ZERO_MARGIN_FX_GUARD` / `ZERO_MARGIN_HKD_FX_GUARD`, `T+2` unsettled FX isolation (`L2-B1` & `require_settled_hkd`), Phase B cash reservation, and crash-before/after-FX-checkpoint retry idempotency.
+2. **`strategies / bob1_strategy_alignment` (`tla/strategies_models/bob1_strategy_alignment/`)** — 1-level BoB #1 verification ladder:
+   - `L0_bob1_invariants_and_lifecycle`: End-to-end alignment of `us_macro.py` v4 (Staggered 2W K=2), `us_quality_mom.py` v2 (rank-16 hysteresis, sector cap `<= 2`, 2.5% drift lock), `hk_etf.py` v2 (orthogonal core-cluster dedup, instant shock exit bypassing GP smoothing), `hk_bluechip.py` v2 (Boyd L1-NTZ, `< 2.5%` micro-trade filter, 14% cap), monthly causal HRP Strategic Allocator (`[0.05, 0.60]`, excess-slack recycling, all-negative Rattray -> `SHY.US`, 3% drift band), and `build_weekly_plan` same-day re-run idempotency (`AllocationState.prior_state`).
 
 ## Fault model
 - **Design-tolerated faults & asynchronous events**:

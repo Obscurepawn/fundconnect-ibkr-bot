@@ -44,7 +44,11 @@ if TYPE_CHECKING:
     from ..strategies.composite import PlanTarget, WeeklyPlan
 
 type MarketCode = Literal["US", "HK"]
+type FxDirection = Literal["USD_TO_HKD", "HKD_TO_USD", "NONE"]
 _DEFAULT_POLICY_CONFIG = ExecutionPolicyConfig()
+_ACCEPTED_FX_STATUSES: frozenset[str] = frozenset(
+    {"FILLED", "SUBMITTED", "PRESUBMITTED", "PENDINGSUBMIT", "APIPENDING"}
+)
 
 
 class ActionCode(StrEnum):
@@ -132,6 +136,17 @@ class ExecutionReport:
     state_path: Path | None
 
 
+@dataclass(frozen=True)
+class FxRebalanceReport:
+    direction: FxDirection
+    requested_usd: float
+    usdhkd_rate: float
+    total_equity_usd: float
+    fx_report: FxConversionReport | None
+    alerts: tuple[str, ...]
+    state_path: Path | None
+
+
 def load_execution_state(path: Path, *, expected_plan_sha256: str) -> ExecutionState | None:
     if not path.exists():
         return None
@@ -189,6 +204,161 @@ def compute_portfolio_equity_usd(
         mv = pos.quantity * mark
         eq_usd += mv if pos.currency == "USD" else (mv / usdhkd_rate)
     return max(0.0, eq_usd)
+
+
+def _plan_market_budget_weights(plan: WeeklyPlan) -> tuple[float, float]:
+    """Return normalized `(us_budget_weight, hk_budget_weight)` summing to 1.0 from `plan`."""
+    hk_raw = 0.0
+    us_raw = 0.0
+    for key, val_str in sorted(plan.sleeve_weights.items()):
+        low = key.lower()
+        val = max(0.0, float(val_str))
+        if low.startswith("hk"):
+            hk_raw += val
+        elif low.startswith("us") or "shy" in low:
+            us_raw += val
+
+    if us_raw + hk_raw > 0.0:
+        if us_raw + hk_raw < 1.0 - 1e-6:
+            # Rattray negative-trend overflow routes residual capital to US defensive SHY.US
+            hk_w = min(1.0, hk_raw)
+            return max(0.0, 1.0 - hk_w), hk_w
+        total = us_raw + hk_raw
+        hk_w = min(1.0, max(0.0, hk_raw / total))
+        return 1.0 - hk_w, hk_w
+
+    us_t = sum(float(t.portfolio_weight) for t in plan.targets_for_market("US"))
+    hk_t = sum(float(t.portfolio_weight) for t in plan.targets_for_market("HK"))
+    if us_t + hk_t <= 0.0:
+        return 0.0, 0.0
+    if us_t + hk_t < 1.0:
+        hk_w = min(1.0, max(0.0, hk_t))
+        return max(0.0, 1.0 - hk_w), hk_w
+    total_t = us_t + hk_t
+    hk_w = min(1.0, max(0.0, hk_t / total_t))
+    return 1.0 - hk_w, hk_w
+
+
+def compute_cross_currency_fx_need(
+    plan: WeeklyPlan,
+    positions: Mapping[str, PositionSnap],
+    cash: Mapping[CurrencyCode, CashSnap],
+    quotes: Mapping[str, Quote],
+    usdhkd_rate: float = 7.80,
+    *,
+    market: MarketCode | None = None,
+    config: ExecutionPolicyConfig = _DEFAULT_POLICY_CONFIG,
+) -> tuple[FxDirection, float]:
+    """Deterministically compute required cross-currency FX rebalance (`USD <-> HKD`) in USD.
+
+    Compares current market-allocated capital (`us_assets_usd + usd_cash` vs
+    `hk_assets_usd + hkd_cash_usd`) against the plan's target market sleeve budgets.
+    Returns `("NONE", 0.0)` whenever the imbalance is below `config.min_fx_rebalance_usd`.
+    """
+    if usdhkd_rate <= 0.0:
+        return ("NONE", 0.0)
+
+    us_target_w, hk_target_w = _plan_market_budget_weights(plan)
+    if us_target_w + hk_target_w <= 0.0:
+        return ("NONE", 0.0)
+
+    usd_cash = cash["USD"].total_cash if "USD" in cash else 0.0
+    hkd_cash = cash["HKD"].total_cash if "HKD" in cash else 0.0
+    us_assets_usd = 0.0
+    hk_assets_usd = 0.0
+    for sym, pos in positions.items():
+        if pos.quantity == 0:
+            continue
+        q = quotes.get(sym)
+        mark = q.mid if (q is not None and q.is_valid) else pos.market_price
+        mv = pos.quantity * mark
+        if pos.currency == "USD":
+            us_assets_usd += mv
+        else:
+            hk_assets_usd += mv / usdhkd_rate
+
+    current_us_usd = us_assets_usd + usd_cash
+    current_hk_usd = hk_assets_usd + (hkd_cash / usdhkd_rate)
+    total_equity_usd = max(0.0, current_us_usd + current_hk_usd)
+    if total_equity_usd <= 0.0:
+        return ("NONE", 0.0)
+
+    target_us_usd = us_target_w * total_equity_usd
+    target_hk_usd = hk_target_w * total_equity_usd
+
+    usd_to_hkd_need = min(current_us_usd - target_us_usd, target_hk_usd - current_hk_usd)
+    hkd_to_usd_need = min(current_hk_usd - target_hk_usd, target_us_usd - current_us_usd)
+    deadband = max(0.0, float(config.min_fx_rebalance_usd))
+
+    if market == "US":
+        if usd_to_hkd_need > 0.0 and usd_to_hkd_need >= deadband:
+            return ("USD_TO_HKD", round(usd_to_hkd_need, 2))
+        return ("NONE", 0.0)
+
+    if market == "HK":
+        if hkd_to_usd_need > 0.0 and hkd_to_usd_need >= deadband:
+            return ("HKD_TO_USD", round(hkd_to_usd_need, 2))
+        return ("NONE", 0.0)
+
+    if usd_to_hkd_need > 0.0 and usd_to_hkd_need >= deadband:
+        return ("USD_TO_HKD", round(usd_to_hkd_need, 2))
+    if hkd_to_usd_need > 0.0 and hkd_to_usd_need >= deadband:
+        return ("HKD_TO_USD", round(hkd_to_usd_need, 2))
+    return ("NONE", 0.0)
+
+
+def _compute_usd_fx_required(
+    fx_usd: float,
+    config: ExecutionPolicyConfig,
+    *,
+    include_fee_buffer: bool = True,
+) -> float:
+    """Compute worst-case USD cash required (integer rounded quantity + FX fee buffer) to sell USD."""
+    usd_qty = round(fx_usd)
+    if usd_qty <= 0:
+        return 0.0
+    if not include_fee_buffer:
+        return float(usd_qty)
+    fee_mult = 1.0 + max(0.0, config.hk_fx_fee_buffer_bps) / 10_000.0
+    # Cover integer-rounded order quantity plus at least IBKR's $2.00 USD minimum FX commission
+    return round(max(usd_qty * fee_mult, usd_qty + 2.5), 2)
+
+
+def _compute_hkd_fx_required(
+    fx_usd: float, usdhkd_rate: float, config: ExecutionPolicyConfig
+) -> float:
+    """Compute worst-case HKD cash required (limit rate + FX fee buffer) to buy `fx_usd` USD."""
+    usd_qty = round(fx_usd)
+    if usd_qty <= 0 or usdhkd_rate <= 0.0:
+        return 0.0
+    worst_rate = round(usdhkd_rate + max(0.0, config.fx_limit_slippage_hkd), 4)
+    fee_mult = 1.0 + max(0.0, config.hk_fx_fee_buffer_bps) / 10_000.0
+    base_hkd = usd_qty * worst_rate
+    # Cover at least IBKR's $2.00 USD minimum FX commission (with small margin)
+    min_comm_hkd = 2.5 * worst_rate
+    return round(max(base_hkd * fee_mult, base_hkd + min_comm_hkd), 2)
+
+
+def _invoke_fx_convert(
+    broker: BrokerAdapter,
+    direction: Literal["USD_TO_HKD", "HKD_TO_USD"],
+    usd_amount: float,
+    *,
+    usdhkd_rate: float,
+    dry_run: bool,
+    config: ExecutionPolicyConfig,
+) -> FxConversionReport:
+    """Invoke `broker.convert_*` preserving exact 3-arg `BrokerAdapter` protocol signatures."""
+    slip_delta = config.fx_limit_slippage_hkd - 0.0005
+    if direction == "USD_TO_HKD":
+        if abs(slip_delta) <= 1e-9:
+            return broker.convert_usd_to_hkd(usd_amount, dry_run=dry_run)
+        adj_rate = round(usdhkd_rate - slip_delta, 4)
+        return broker.convert_usd_to_hkd(usd_amount, limit_rate=adj_rate, dry_run=dry_run)
+    if abs(slip_delta) <= 1e-9:
+        return broker.convert_hkd_to_usd(usd_amount, dry_run=dry_run)
+    adj_rate = round(usdhkd_rate + slip_delta, 4)
+    return broker.convert_hkd_to_usd(usd_amount, limit_rate=adj_rate, dry_run=dry_run)
 
 
 def _select_style_and_limit(
@@ -1009,10 +1179,16 @@ def compute_spendable_cash(
     cash_snap: CashSnap,
     *,
     reserve_amount: float = 0.0,
+    require_settled: bool | None = None,
     config: ExecutionPolicyConfig = _DEFAULT_POLICY_CONFIG,
 ) -> float:
     """Compute non-borrowed spendable cash for Phase B buys (zero-margin-interest guard)."""
-    if cash_snap.currency == "HKD" and config.require_settled_hkd:
+    enforce_settled = (
+        require_settled
+        if require_settled is not None
+        else (cash_snap.currency == "HKD" and config.require_settled_hkd)
+    )
+    if enforce_settled:
         base = min(cash_snap.total_cash, cash_snap.settled_cash, cash_snap.available_funds)
     else:
         base = min(cash_snap.total_cash, cash_snap.available_funds)
@@ -1126,11 +1302,12 @@ def execute_market_rebalance(
     use_adaptive: bool = True,
     bootstrap_fx_usd: float = 0.0,
     allow_fx_convert: bool = False,
+    auto_fx_rebalance: bool = False,
     state_dir: Path | None = None,
     config: ExecutionPolicyConfig = _DEFAULT_POLICY_CONFIG,
     sleep_fn: Callable[[float], None] | None = None,
 ) -> ExecutionReport:
-    """Run two-phase Sell-then-Buy execution with walk-limit repricing and state persistence."""
+    """Run two-phase Sell-then-Buy execution with walk-limit repricing, bidirectional FX, and state persistence."""
     exec_session = (
         plan.hk_execution_session.isoformat()
         if market == "HK"
@@ -1208,103 +1385,315 @@ def execute_market_rebalance(
 
     # Refresh cash snapshot after Phase A sells before optional FX & Phase B cash cap
     ccy: CurrencyCode = "HKD" if market == "HK" else "USD"
+    pre_c = cash.get(ccy, CashSnap(ccy, 0.0, 0.0, 0.0))
     after_sells_c = broker.get_cash().get(ccy, CashSnap(ccy, 0.0, 0.0, 0.0))
+    realized_sell_net = _realized_sell_net_proceeds(batch.phase_a_sells, phase_a_fills, config)
 
-    # Optional FX conversion during US bootstrap
+    # Optional FX conversion:
+    # - US market: explicit bootstrap_fx_usd > 0 (preserved verbatim) OR auto_fx_rebalance USD -> HKD
+    # - HK market: auto_fx_rebalance HKD -> USD (strict settled/matched HKD guard + pre-Phase-B checkpoint)
     fx_report: FxConversionReport | None = None
     fx_executed_this_run = False
-    reserve_usd = 0.0
-    if market == "US" and bootstrap_fx_usd > 0.0:
-        fx_intent_id = _make_intent_id(plan.plan_sha256, exec_session, "US", "USD.HKD", "SELL", 1)
-        fx_done_in_state = fx_intent_id in completed
-        fx_open_working = any(
-            oo.symbol == "USD.HKD" and oo.side == "SELL" and oo.remaining_qty > 0
+    fx_deduct_local = 0.0
+    reserve_local = 0.0
+    is_bootstrap_fx = market == "US" and bootstrap_fx_usd > 0.0
+
+    if market == "US":
+        working_fx_sell_usd = sum(
+            oo.remaining_qty
             for oo in open_orders
+            if oo.symbol == "USD.HKD" and oo.side == "SELL" and oo.remaining_qty > 0
         )
-        if dry_run:
-            if allow_fx_convert:
-                fx_report = broker.convert_usd_to_hkd(bootstrap_fx_usd, dry_run=True)
-                alerts.append(fx_report.settlement_warning)
+        fx_req_usd = 0.0
+        if is_bootstrap_fx:
+            fx_req_usd = bootstrap_fx_usd
+        elif auto_fx_rebalance:
+            fx_dir, auto_usd = compute_cross_currency_fx_need(
+                plan,
+                positions,
+                cash,
+                quotes,
+                usdhkd,
+                market="US",
+                config=config,
+            )
+            if fx_dir == "USD_TO_HKD" and auto_usd > 0.0:
+                fx_req_usd = auto_usd
+
+        fx_usd_needed = _compute_usd_fx_required(
+            fx_req_usd, config, include_fee_buffer=not is_bootstrap_fx
+        )
+        if fx_req_usd > 0.0 and fx_usd_needed > 0.0:
+            fx_intent_id = _make_intent_id(
+                plan.plan_sha256, exec_session, "US", "USD.HKD", "SELL", 1
+            )
+            fx_done_in_state = fx_intent_id in completed
+            fx_open_working = working_fx_sell_usd > 0
+            if dry_run:
+                if allow_fx_convert:
+                    fx_report = _invoke_fx_convert(
+                        broker,
+                        "USD_TO_HKD",
+                        fx_req_usd,
+                        usdhkd_rate=usdhkd,
+                        dry_run=True,
+                        config=config,
+                    )
+                    fx_deduct_local = max(fx_report.sell_amount, fx_usd_needed)
+                    alerts.append(fx_report.settlement_warning)
+                else:
+                    reserve_local = fx_usd_needed
+                    alerts.append(
+                        f"[FX_RESERVE_NOTE] Reserved ${fx_usd_needed:,.2f} USD unspent for HK sleeve; "
+                        f"pass --allow-fx-convert (after T+1 US settlement for zero margin interest) to convert USD.HKD."
+                    )
+            elif fx_done_in_state or fx_open_working:
+                working_usd_needed = _compute_usd_fx_required(
+                    float(working_fx_sell_usd),
+                    config,
+                    include_fee_buffer=not is_bootstrap_fx,
+                )
+                reserve_local = max(fx_usd_needed, working_usd_needed) if fx_open_working else 0.0
+                if allow_fx_convert:
+                    prev_fx = completed.get(fx_intent_id, {})
+                    fx_report = FxConversionReport(
+                        pair="USD.HKD",
+                        sell_currency="USD",
+                        buy_currency="HKD",
+                        sell_amount=float(prev_fx.get("sell_amount", round(fx_req_usd))),
+                        estimated_buy_amount=float(
+                            prev_fx.get(
+                                "estimated_buy_amount", round(fx_req_usd * usdhkd, 2)
+                            )
+                        ),
+                        rate=float(prev_fx.get("rate", usdhkd)),
+                        order_id=str(prev_fx.get("order_id", "OPEN-FX-USDHKD")),
+                        status="ALREADY_COMPLETED",
+                        settlement_warning=(
+                            "FX conversion already completed or working for this plan session; "
+                            "skipping duplicate USD.HKD conversion."
+                        ),
+                    )
+                    alerts.append(fx_report.settlement_warning)
+            elif allow_fx_convert:
+                pre_fx_total = max(after_sells_c.total_cash, pre_c.total_cash + realized_sell_net)
+                pre_fx_avail = max(
+                    after_sells_c.available_funds, pre_c.available_funds + realized_sell_net
+                )
+                if not is_bootstrap_fx and config.require_settled_usd_for_fx:
+                    pre_fx_settled = after_sells_c.settled_cash
+                    non_borrowed_usd = min(pre_fx_total, pre_fx_settled, pre_fx_avail)
+                    guard_label = "Settled non-borrowed USD cash"
+                else:
+                    non_borrowed_usd = min(pre_fx_total, pre_fx_avail)
+                    guard_label = "Non-borrowed USD cash"
+                if non_borrowed_usd + 1e-6 < fx_usd_needed:
+                    reserve_local = fx_usd_needed
+                    alerts.append(
+                        f"[ZERO_MARGIN_FX_GUARD] {guard_label} ({non_borrowed_usd:,.2f}) < "
+                        f"required USD for USD->HKD FX conversion ({fx_usd_needed:,.2f}); "
+                        f"skipped USD.HKD conversion to prevent margin borrowing."
+                    )
+                else:
+                    fx_report = _invoke_fx_convert(
+                        broker,
+                        "USD_TO_HKD",
+                        fx_req_usd,
+                        usdhkd_rate=usdhkd,
+                        dry_run=False,
+                        config=config,
+                    )
+                    alerts.append(fx_report.settlement_warning)
+                    if fx_report.status.upper() not in _ACCEPTED_FX_STATUSES:
+                        reserve_local = fx_usd_needed
+                    else:
+                        fx_executed_this_run = True
+                        fx_deduct_local = max(fx_report.sell_amount, fx_usd_needed)
+                        completed[fx_intent_id] = {
+                            "order_id": fx_report.order_id,
+                            "intent_id": fx_intent_id,
+                            "symbol": "USD.HKD",
+                            "side": "SELL",
+                            "sell_amount": fx_report.sell_amount,
+                            "estimated_buy_amount": fx_report.estimated_buy_amount,
+                            "rate": fx_report.rate,
+                            "status": fx_report.status,
+                        }
+                        if state_path is not None:
+                            save_execution_state(
+                                ExecutionState(
+                                    plan_sha256=plan.plan_sha256,
+                                    execution_session=exec_session,
+                                    market=market,
+                                    completed_intents=completed,
+                                    updated_at_utc=datetime.now(UTC).isoformat(),
+                                ),
+                                state_path,
+                            )
             else:
-                reserve_usd = bootstrap_fx_usd
+                reserve_local = fx_usd_needed
                 alerts.append(
-                    f"[FX_RESERVE_NOTE] Reserved ${bootstrap_fx_usd:,.2f} USD unspent for HK sleeve; "
+                    f"[FX_RESERVE_NOTE] Reserved ${fx_usd_needed:,.2f} USD unspent for HK sleeve; "
                     f"pass --allow-fx-convert (after T+1 US settlement for zero margin interest) to convert USD.HKD."
                 )
-        elif fx_done_in_state or fx_open_working:
-            reserve_usd = bootstrap_fx_usd if fx_open_working else 0.0
-            if allow_fx_convert:
-                prev_fx = completed.get(fx_intent_id, {})
-                fx_report = FxConversionReport(
-                    pair="USD.HKD",
-                    sell_currency="USD",
-                    buy_currency="HKD",
-                    sell_amount=float(prev_fx.get("sell_amount", round(bootstrap_fx_usd))),
-                    estimated_buy_amount=float(
-                        prev_fx.get(
-                            "estimated_buy_amount", round(bootstrap_fx_usd * usdhkd, 2)
-                        )
-                    ),
-                    rate=float(prev_fx.get("rate", usdhkd)),
-                    order_id=str(prev_fx.get("order_id", "OPEN-FX-USDHKD")),
-                    status="ALREADY_COMPLETED",
-                    settlement_warning=(
-                        "FX conversion already completed or working for this plan session; "
-                        "skipping duplicate USD.HKD conversion."
-                    ),
-                )
-                alerts.append(fx_report.settlement_warning)
-        elif allow_fx_convert:
-            pre_fx_c = cash.get("USD", CashSnap("USD", 0.0, 0.0, 0.0))
-            realized_sell_net_fx = _realized_sell_net_proceeds(
-                batch.phase_a_sells, phase_a_fills, config
+
+        if auto_fx_rebalance and working_fx_sell_usd > 0:
+            reserve_local = max(
+                reserve_local,
+                _compute_usd_fx_required(
+                    float(working_fx_sell_usd), config, include_fee_buffer=True
+                ),
             )
-            pre_fx_total = max(after_sells_c.total_cash, pre_fx_c.total_cash + realized_sell_net_fx)
-            pre_fx_avail = max(
-                after_sells_c.available_funds, pre_fx_c.available_funds + realized_sell_net_fx
+
+    elif market == "HK" and auto_fx_rebalance:
+        working_fx_buy_usd = sum(
+            oo.remaining_qty
+            for oo in open_orders
+            if oo.symbol == "USD.HKD" and oo.side == "BUY" and oo.remaining_qty > 0
+        )
+        fx_dir, fx_req_usd = compute_cross_currency_fx_need(
+            plan,
+            positions,
+            cash,
+            quotes,
+            usdhkd,
+            market="HK",
+            config=config,
+        )
+        if fx_dir == "HKD_TO_USD" and fx_req_usd > 0.0:
+            fx_hkd_needed = _compute_hkd_fx_required(fx_req_usd, usdhkd, config)
+            fx_intent_id = _make_intent_id(
+                plan.plan_sha256, exec_session, "HK", "USD.HKD", "BUY", 1
             )
-            non_borrowed_usd = min(pre_fx_total, pre_fx_avail)
-            if non_borrowed_usd + 1e-6 < bootstrap_fx_usd:
-                reserve_usd = bootstrap_fx_usd
-                alerts.append(
-                    f"[ZERO_MARGIN_FX_GUARD] Non-borrowed USD cash ({non_borrowed_usd:,.2f}) < "
-                    f"requested FX conversion ({bootstrap_fx_usd:,.2f}); skipped USD.HKD "
-                    f"conversion to prevent margin borrowing."
-                )
-            else:
-                fx_report = broker.convert_usd_to_hkd(bootstrap_fx_usd, dry_run=False)
-                alerts.append(fx_report.settlement_warning)
-                if fx_report.status.upper() not in ("FILLED", "SUBMITTED", "PRESUBMITTED", "PENDINGSUBMIT", "APIPENDING"):
-                    reserve_usd = bootstrap_fx_usd
+            fx_done_in_state = fx_intent_id in completed
+            fx_open_working = working_fx_buy_usd > 0
+            if dry_run:
+                if allow_fx_convert:
+                    fx_report = _invoke_fx_convert(
+                        broker,
+                        "HKD_TO_USD",
+                        fx_req_usd,
+                        usdhkd_rate=usdhkd,
+                        dry_run=True,
+                        config=config,
+                    )
+                    fx_deduct_local = max(fx_report.sell_amount, fx_hkd_needed)
+                    alerts.append(fx_report.settlement_warning)
                 else:
-                    fx_executed_this_run = True
-                    completed[fx_intent_id] = {
-                        "order_id": fx_report.order_id,
-                        "intent_id": fx_intent_id,
-                        "symbol": "USD.HKD",
-                        "side": "SELL",
-                        "sell_amount": fx_report.sell_amount,
-                        "estimated_buy_amount": fx_report.estimated_buy_amount,
-                        "rate": fx_report.rate,
-                        "status": fx_report.status,
-                    }
-                    if state_path is not None:
-                        save_execution_state(
-                            ExecutionState(
-                                plan_sha256=plan.plan_sha256,
-                                execution_session=exec_session,
-                                market=market,
-                                completed_intents=completed,
-                                updated_at_utc=datetime.now(UTC).isoformat(),
-                            ),
-                            state_path,
-                        )
-        else:
-            reserve_usd = bootstrap_fx_usd
-            alerts.append(
-                f"[FX_RESERVE_NOTE] Reserved ${bootstrap_fx_usd:,.2f} USD unspent for HK sleeve; "
-                f"pass --allow-fx-convert (after T+1 US settlement for zero margin interest) to convert USD.HKD."
+                    reserve_local = fx_hkd_needed
+                    alerts.append(
+                        f"[FX_RESERVE_NOTE] Reserved HK${fx_hkd_needed:,.2f} HKD unspent for US sleeve "
+                        f"(~${fx_req_usd:,.2f} USD); pass --allow-fx-convert to convert HKD -> USD."
+                    )
+            elif fx_done_in_state or fx_open_working:
+                reserve_local = (
+                    max(
+                        fx_hkd_needed,
+                        _compute_hkd_fx_required(float(working_fx_buy_usd), usdhkd, config),
+                    )
+                    if fx_open_working
+                    else 0.0
+                )
+                if allow_fx_convert:
+                    prev_fx = completed.get(fx_intent_id, {})
+                    fx_report = FxConversionReport(
+                        pair="USD.HKD",
+                        sell_currency="HKD",
+                        buy_currency="USD",
+                        sell_amount=float(
+                            prev_fx.get("sell_amount", round(round(fx_req_usd) * usdhkd, 2))
+                        ),
+                        estimated_buy_amount=float(
+                            prev_fx.get("estimated_buy_amount", round(fx_req_usd))
+                        ),
+                        rate=float(prev_fx.get("rate", usdhkd)),
+                        order_id=str(prev_fx.get("order_id", "OPEN-FX-HKDUSD")),
+                        status="ALREADY_COMPLETED",
+                        settlement_warning=(
+                            "HKD -> USD FX conversion already completed or working for this plan "
+                            "session; skipping duplicate USD.HKD BUY conversion."
+                        ),
+                    )
+                    alerts.append(fx_report.settlement_warning)
+            elif allow_fx_convert:
+                eff_hkd_total = max(after_sells_c.total_cash, pre_c.total_cash + realized_sell_net)
+                eff_hkd_settled = min(
+                    eff_hkd_total,
+                    max(after_sells_c.settled_cash, pre_c.settled_cash + realized_sell_net),
+                )
+                eff_hkd_avail = max(
+                    after_sells_c.available_funds, pre_c.available_funds + realized_sell_net
+                )
+                spendable_settled_hkd = min(eff_hkd_total, eff_hkd_settled, eff_hkd_avail)
+                if spendable_settled_hkd + 1e-6 < fx_hkd_needed:
+                    reserve_local = fx_hkd_needed
+                    alerts.append(
+                        f"[ZERO_MARGIN_FX_GUARD] Settled HKD cash ({spendable_settled_hkd:,.2f}) < "
+                        f"required HKD for HKD->USD FX conversion ({fx_hkd_needed:,.2f}, incl. "
+                        f"slippage+fee buffer); skipped USD.HKD BUY and reserved HKD from Phase B "
+                        f"buys to prevent margin borrowing."
+                    )
+                else:
+                    fx_report = _invoke_fx_convert(
+                        broker,
+                        "HKD_TO_USD",
+                        fx_req_usd,
+                        usdhkd_rate=usdhkd,
+                        dry_run=False,
+                        config=config,
+                    )
+                    alerts.append(fx_report.settlement_warning)
+                    if fx_report.status.upper() not in _ACCEPTED_FX_STATUSES:
+                        reserve_local = fx_hkd_needed
+                    else:
+                        fx_executed_this_run = True
+                        fx_deduct_local = max(fx_report.sell_amount, fx_hkd_needed)
+                        completed[fx_intent_id] = {
+                            "order_id": fx_report.order_id,
+                            "intent_id": fx_intent_id,
+                            "symbol": "USD.HKD",
+                            "side": "BUY",
+                            "sell_amount": fx_report.sell_amount,
+                            "estimated_buy_amount": fx_report.estimated_buy_amount,
+                            "rate": fx_report.rate,
+                            "status": fx_report.status,
+                        }
+                        if state_path is not None:
+                            save_execution_state(
+                                ExecutionState(
+                                    plan_sha256=plan.plan_sha256,
+                                    execution_session=exec_session,
+                                    market=market,
+                                    completed_intents=completed,
+                                    updated_at_utc=datetime.now(UTC).isoformat(),
+                                ),
+                                state_path,
+                            )
+            else:
+                reserve_local = fx_hkd_needed
+                alerts.append(
+                    f"[FX_RESERVE_NOTE] Reserved HK${fx_hkd_needed:,.2f} HKD unspent for US sleeve "
+                    f"(~${fx_req_usd:,.2f} USD); pass --allow-fx-convert to convert HKD -> USD."
+                )
+
+        if working_fx_buy_usd > 0:
+            reserve_local = max(
+                reserve_local,
+                _compute_hkd_fx_required(float(working_fx_buy_usd), usdhkd, config),
             )
+
+    # Under bidirectional auto FX rebalancing, isolate unsettled T+2 HKD->USD FX proceeds
+    # from T+1 US equity Phase B buys (while still allowing same-session T+1 US sell proceeds).
+    require_settled_for_buys: bool | None = (
+        True
+        if (
+            ccy == "USD"
+            and auto_fx_rebalance
+            and not is_bootstrap_fx
+            and config.require_settled_usd_for_fx
+        )
+        else None
+    )
 
     if dry_run:
         # Simulate same-session Phase A sell proceeds (US T+1 -> US T+1, SEHK T+2 -> SEHK T+2)
@@ -1313,35 +1702,39 @@ def execute_market_rebalance(
             for s in batch.phase_a_sells
             if s.style != "PROTECTIVE_FLOOR_LIMIT"
         )
-        fx_dry_deduct = (
-            fx_report.sell_amount if (ccy == "USD" and fx_report is not None) else 0.0
-        )
         sim_cash = CashSnap(
             currency=ccy,
-            total_cash=max(0.0, after_sells_c.total_cash + est_proceeds - fx_dry_deduct),
-            settled_cash=max(0.0, after_sells_c.settled_cash + est_proceeds - fx_dry_deduct),
-            available_funds=max(0.0, after_sells_c.available_funds + est_proceeds - fx_dry_deduct),
+            total_cash=max(0.0, after_sells_c.total_cash + est_proceeds - fx_deduct_local),
+            settled_cash=max(0.0, after_sells_c.settled_cash + est_proceeds - fx_deduct_local),
+            available_funds=max(0.0, after_sells_c.available_funds + est_proceeds - fx_deduct_local),
         )
-        spendable = compute_spendable_cash(sim_cash, reserve_amount=reserve_usd, config=config)
+        spendable = compute_spendable_cash(
+            sim_cash,
+            reserve_amount=reserve_local,
+            require_settled=require_settled_for_buys,
+            config=config,
+        )
     else:
         # Credit realized same-session Phase A sells (same settlement cycle as Phase B buys:
         # US T+1 == T+1, SEHK CCASS T+2 == T+2) while keeping pre-existing unsettled FX isolated!
-        pre_c = cash.get(ccy, CashSnap(ccy, 0.0, 0.0, 0.0))
-        realized_sell_net = _realized_sell_net_proceeds(batch.phase_a_sells, phase_a_fills, config)
         eff_total = max(after_sells_c.total_cash, pre_c.total_cash + realized_sell_net)
         eff_settled = min(
             eff_total,
             max(after_sells_c.settled_cash, pre_c.settled_cash + realized_sell_net),
         )
         eff_avail = max(after_sells_c.available_funds, pre_c.available_funds + realized_sell_net)
-        if ccy == "USD" and fx_executed_this_run and fx_report is not None:
-            post_fx_c = broker.get_cash().get("USD", after_sells_c)
-            eff_total = max(0.0, min(post_fx_c.total_cash, eff_total - fx_report.sell_amount))
-            eff_settled = max(
-                0.0, min(eff_total, post_fx_c.settled_cash, eff_settled - fx_report.sell_amount)
-            )
+        if fx_executed_this_run and fx_report is not None:
+            post_fx_c = broker.get_cash().get(ccy, after_sells_c)
+            deduct = max(fx_report.sell_amount, fx_deduct_local)
+            eff_total = max(0.0, min(post_fx_c.total_cash, eff_total - deduct))
+            if ccy == "USD" and is_bootstrap_fx:
+                eff_settled = max(
+                    0.0, min(eff_total, post_fx_c.settled_cash, eff_settled - deduct)
+                )
+            else:
+                eff_settled = max(0.0, min(eff_total, eff_settled - deduct))
             eff_avail = max(
-                0.0, min(post_fx_c.available_funds, eff_avail - fx_report.sell_amount)
+                0.0, min(post_fx_c.available_funds, eff_avail - deduct)
             )
         eff_cash = CashSnap(
             currency=ccy,
@@ -1349,7 +1742,12 @@ def execute_market_rebalance(
             settled_cash=eff_settled,
             available_funds=eff_avail,
         )
-        spendable = compute_spendable_cash(eff_cash, reserve_amount=reserve_usd, config=config)
+        spendable = compute_spendable_cash(
+            eff_cash,
+            reserve_amount=reserve_local,
+            require_settled=require_settled_for_buys,
+            config=config,
+        )
 
     capped_buys, cap_warnings = apply_cash_cap_to_buys(
         batch.phase_b_buys, spendable_cash=spendable, config=config
@@ -1389,6 +1787,205 @@ def execute_market_rebalance(
         capped_phase_b_buys=capped_buys,
         phase_b_fills=tuple(phase_b_fills),
         spendable_cash_before_buys=spendable,
+        alerts=tuple(alerts),
+        state_path=state_path,
+    )
+
+
+def execute_fx_rebalance_only(
+    plan: WeeklyPlan,
+    broker: BrokerAdapter,
+    *,
+    market: MarketCode | None = None,
+    dry_run: bool = True,
+    state_dir: Path | None = None,
+    config: ExecutionPolicyConfig = _DEFAULT_POLICY_CONFIG,
+) -> FxRebalanceReport:
+    """Run standalone settled-cash `USD <-> HKD` FX rebalancing between market sessions.
+
+    Shares the exact per-market `ExecutionState` file and `fx_intent_id` with
+    `execute_market_rebalance` so inter-session FX runs and market-open runs never submit
+    duplicate `USD.HKD` orders across crashes or retries.
+    """
+    positions = broker.get_positions()
+    cash = broker.get_cash()
+    open_orders = broker.get_open_orders()
+    usdhkd = broker.get_usdhkd_rate(default=config.default_usdhkd_rate)
+    total_eq_usd = compute_portfolio_equity_usd(positions, cash, {}, usdhkd)
+
+    direction, fx_usd = compute_cross_currency_fx_need(
+        plan,
+        positions,
+        cash,
+        {},
+        usdhkd,
+        market=market,
+        config=config,
+    )
+    alerts: list[str] = []
+    if direction == "NONE" or fx_usd <= 0.0:
+        return FxRebalanceReport(
+            direction="NONE",
+            requested_usd=0.0,
+            usdhkd_rate=usdhkd,
+            total_equity_usd=total_eq_usd,
+            fx_report=None,
+            alerts=(),
+            state_path=None,
+        )
+
+    src_market: MarketCode = "US" if direction == "USD_TO_HKD" else "HK"
+    fx_side: OrderSide = "SELL" if direction == "USD_TO_HKD" else "BUY"
+    exec_session = (
+        plan.hk_execution_session.isoformat()
+        if src_market == "HK"
+        else plan.us_execution_session.isoformat()
+    )
+    state_path = (
+        state_dir / f"execution_state_{exec_session.replace('-', '')}_{src_market}.json"
+        if state_dir is not None
+        else None
+    )
+    persisted = (
+        load_execution_state(state_path, expected_plan_sha256=plan.plan_sha256)
+        if state_path is not None
+        else None
+    )
+    completed: dict[str, dict[str, Any]] = dict(persisted.completed_intents) if persisted else {}
+
+    fx_intent_id = _make_intent_id(plan.plan_sha256, exec_session, src_market, "USD.HKD", fx_side, 1)
+    fx_done_in_state = fx_intent_id in completed
+    fx_open_working = any(
+        oo.symbol == "USD.HKD" and oo.side == fx_side and oo.remaining_qty > 0
+        for oo in open_orders
+    )
+
+    if not dry_run and (fx_done_in_state or fx_open_working):
+        prev_fx = completed.get(fx_intent_id, {})
+        if direction == "USD_TO_HKD":
+            dup_report = FxConversionReport(
+                pair="USD.HKD",
+                sell_currency="USD",
+                buy_currency="HKD",
+                sell_amount=float(prev_fx.get("sell_amount", round(fx_usd))),
+                estimated_buy_amount=float(
+                    prev_fx.get("estimated_buy_amount", round(fx_usd * usdhkd, 2))
+                ),
+                rate=float(prev_fx.get("rate", usdhkd)),
+                order_id=str(prev_fx.get("order_id", "OPEN-FX-USDHKD")),
+                status="ALREADY_COMPLETED",
+                settlement_warning=(
+                    "FX conversion already completed or working for this plan session; "
+                    "skipping duplicate USD.HKD SELL conversion."
+                ),
+            )
+        else:
+            dup_report = FxConversionReport(
+                pair="USD.HKD",
+                sell_currency="HKD",
+                buy_currency="USD",
+                sell_amount=float(
+                    prev_fx.get("sell_amount", round(round(fx_usd) * usdhkd, 2))
+                ),
+                estimated_buy_amount=float(prev_fx.get("estimated_buy_amount", round(fx_usd))),
+                rate=float(prev_fx.get("rate", usdhkd)),
+                order_id=str(prev_fx.get("order_id", "OPEN-FX-HKDUSD")),
+                status="ALREADY_COMPLETED",
+                settlement_warning=(
+                    "FX conversion already completed or working for this plan session; "
+                    "skipping duplicate USD.HKD BUY conversion."
+                ),
+            )
+        alerts.append(dup_report.settlement_warning)
+        return FxRebalanceReport(
+            direction=direction,
+            requested_usd=fx_usd,
+            usdhkd_rate=usdhkd,
+            total_equity_usd=total_eq_usd,
+            fx_report=dup_report,
+            alerts=tuple(alerts),
+            state_path=state_path,
+        )
+
+    # Zero-margin settled-cash check in source currency
+    insufficient_alert: str | None = None
+    if direction == "USD_TO_HKD":
+        usd_c = cash.get("USD", CashSnap("USD", 0.0, 0.0, 0.0))
+        fx_usd_needed = _compute_usd_fx_required(fx_usd, config, include_fee_buffer=True)
+        avail_usd = (
+            min(usd_c.total_cash, usd_c.settled_cash, usd_c.available_funds)
+            if config.require_settled_usd_for_fx
+            else min(usd_c.total_cash, usd_c.available_funds)
+        )
+        if avail_usd + 1e-6 < fx_usd_needed:
+            insufficient_alert = (
+                f"[ZERO_MARGIN_FX_GUARD] Settled non-borrowed USD cash ({avail_usd:,.2f}) < "
+                f"required USD for USD->HKD FX conversion ({fx_usd_needed:,.2f}, incl. "
+                f"rounding+fee buffer); skipped USD.HKD SELL to prevent margin borrowing."
+            )
+    else:
+        hkd_c = cash.get("HKD", CashSnap("HKD", 0.0, 0.0, 0.0))
+        fx_hkd_needed = _compute_hkd_fx_required(fx_usd, usdhkd, config)
+        avail_hkd = min(hkd_c.total_cash, hkd_c.settled_cash, hkd_c.available_funds)
+        if avail_hkd + 1e-6 < fx_hkd_needed:
+            insufficient_alert = (
+                f"[ZERO_MARGIN_FX_GUARD] Settled HKD cash ({avail_hkd:,.2f}) < required HKD for "
+                f"HKD->USD FX conversion ({fx_hkd_needed:,.2f}, incl. slippage+fee buffer); "
+                f"skipped USD.HKD BUY to prevent margin borrowing."
+            )
+
+    if insufficient_alert is not None:
+        alerts.append(insufficient_alert)
+        if not dry_run:
+            return FxRebalanceReport(
+                direction=direction,
+                requested_usd=fx_usd,
+                usdhkd_rate=usdhkd,
+                total_equity_usd=total_eq_usd,
+                fx_report=None,
+                alerts=tuple(alerts),
+                state_path=state_path,
+            )
+
+    fx_report = _invoke_fx_convert(
+        broker,
+        direction,
+        fx_usd,
+        usdhkd_rate=usdhkd,
+        dry_run=dry_run,
+        config=config,
+    )
+    alerts.append(fx_report.settlement_warning)
+
+    if not dry_run and fx_report.status.upper() in _ACCEPTED_FX_STATUSES:
+        completed[fx_intent_id] = {
+            "order_id": fx_report.order_id,
+            "intent_id": fx_intent_id,
+            "symbol": "USD.HKD",
+            "side": fx_side,
+            "sell_amount": fx_report.sell_amount,
+            "estimated_buy_amount": fx_report.estimated_buy_amount,
+            "rate": fx_report.rate,
+            "status": fx_report.status,
+        }
+        if state_path is not None:
+            save_execution_state(
+                ExecutionState(
+                    plan_sha256=plan.plan_sha256,
+                    execution_session=exec_session,
+                    market=src_market,
+                    completed_intents=completed,
+                    updated_at_utc=datetime.now(UTC).isoformat(),
+                ),
+                state_path,
+            )
+
+    return FxRebalanceReport(
+        direction=direction,
+        requested_usd=fx_usd,
+        usdhkd_rate=usdhkd,
+        total_equity_usd=total_eq_usd,
+        fx_report=fx_report,
         alerts=tuple(alerts),
         state_path=state_path,
     )

@@ -4,18 +4,26 @@
 
 ---
 
-## 1. Composite Portfolio Architecture
+## 1. Composite Portfolio Architecture (`BoB #1` & Legacy `Hybrid C`)
 
-At each completed weekly cutoff (Friday close for Monday rebalances by default, or Thursday close via `--rebalance-day friday` for Friday `09:45 HKT` HK / `22:45 HKT` US rebalances), `fundconnect-bot plan` evaluates four point-in-time (PIT) quantitative sleeves under the **Hybrid C** rebalancing cadence (default `--cadence hybrid-c`: `+52.75%` empirical backtest return, Sharpe `2.097`, MaxDD `-6.09%`; pass `--cadence uniform-1w` for weekly evaluation on all four sleeves) and emits an immutable, SHA-256-verified execution plan (`plan_YYYYMMDD.json` and `plans/latest_plan.json`):
+At each completed weekly cutoff (Thursday close via `--rebalance-day friday` for Friday `09:48 HKT` HK / `09:48 ET` US rebalances, or Friday close for Monday rebalances), `fundconnect-bot plan` evaluates four point-in-time (PIT) quantitative sleeves and emits an immutable, SHA-256-verified execution plan (`plan_YYYYMMDD.json` and `plans/latest_plan.json`).
 
-| Sleeve ID | Portfolio Weight | Cadence | Universe & Causal Data Inputs | Defensive Safe Haven |
-| :--- | ---: | :---: | :--- | :--- |
-| `us_macro_allweather_v1` | **35%** | **2W** (`US_AW`) | 10 US Macro/Tactical ETFs (`QQQ`, `SPY`, `SCHD`, `GLD`, `IEF`, `TLT`, `SHY`, `IBIT`, `KWEB`, `ASHR`) + Cryptoracle BTC 1d sentiment (`+15m` lag) | `SHY.US` |
-| `us_sector_quality_mom_v1` | **35%** | **1W** (`US_SQM`) | 48 US large-cap equities across 8 sector groups + strict SEC EDGAR `acceptedDate` PIT quarterly fundamentals (`180d` TTL) | `SHY.US` |
-| `hk_etf_southbound_rot_v1` | **20%** | **1W** (`HK_ETF`) | 6 HKD-counter HKEX ETFs (`2800.HK`, `2828.HK`, `3033.HK`, `2823.HK`, `3081.HK`, `3053.HK`) + Tushare Pro Southbound CCASS/GGT breadth (`T+1 08:30 HKT`) | `3053.HK` |
-| `hk_southbound_bluechip_v1` | **10%** | **2W** (`HK_BC`) | 47 HKD-counter Southbound blue chips + CCASS `hk_hold` abnormal flow, persistence, and anti-crowding filters | `3053.HK` |
+### Default Profile: **BoB #1 (`--strategy-profile bob1`, `--allocator-mode hrp_strategic`)**
 
-In **Hybrid C**, `us_macro_allweather_v1` (`2W US_AW`) and `hk_southbound_bluechip_v1` (`2W HK_BC`) freeze their prior sleeve-relative target weights on off-weeks (`HELD_2W_FREEZE`, `11`-day shortened-week threshold) whenever `--out-dir` contains a strictly older `plan_*.json` (even without `--sync-ibkr-holdings`), while `us_sector_quality_mom_v1` (`1W US_SQM`) and `hk_etf_southbound_rot_v1` (`1W HK_ETF`) evaluate every week. When `--sync-ibkr-holdings` is supplied on subsequent weeks, live IBKR holdings and the prior week's plan diagnostics are mapped back into per-sleeve weights so rank-buffer hysteresis (Top-11 HK blue-chip buffer, `+0.20` US SQM retention bonus) and drift-band turnover gates operate seamlessly in live trading. On initial cold start (`0` HK stocks held), the engine automatically runs pure cross-sectional entry selection.
+The default CLI profile combines four upgraded BoB #1 sleeves under a monthly causal **HRP-Strategic** top-level portfolio allocator (`portfolio_alloc.py`, pure stdlib + NumPy with 5-day overlapping returns, Ledoit-Wolf shrinkage covariance, Lopez de Prado HRP `[5%, 60%]` box bounds, excess defensive-slack recycling, Rattray 126d negative-trend damping with all-negative `SHY.US` overflow, and a `3%` monthly drift band; pass `--allocator-mode minvar_lw` for Ledoit-Wolf Minimum Variance):
+
+| Sleeve ID | Dynamic Allocation | Cadence | Universe & Causal Data Inputs | Defensive Safe Haven |
+| :--- | :---: | :---: | :--- | :--- |
+| `us_macro_allweather_v4` | Dynamic (`5%–60%`) | **1W** (internal **Stag2W K=2** tranches) | 10 US Macro/Tactical ETFs (`QQQ`, `SPY`, `SCHD`, `GLD`, `IEF`, `TLT`, `SHY`, `IBIT`, `KWEB`, `ASHR`) + Cryptoracle BTC 4-factor sentiment (`+15m` lag), SBC bond-equity correlation guard & canary brake | `SHY.US` |
+| `us_sector_quality_mom_v2` | Dynamic (`5%–60%`) | **1W** | 48 US large-cap equities (`res_fip_52w` + `ttm_qmj_accruals`, enter `<=10` / hold `<=16`, sector cap `2`, single-name cap `12%`, `2.5%` drift lock) + strict SEC EDGAR `acceptedDate` PIT quarterly fundamentals | `SHY.US` |
+| `hk_etf_southbound_rot_v2` | Dynamic (`5%–60%`) | **1W** | 6 HKD-counter HKEX ETFs (`2800.HK`, `2828.HK`, `3033.HK`, `2823.HK`, `3081.HK`, `3053.HK`) with 3-cluster core deduplication, per-asset vol scaling, instant shock exit, and Tushare Pro Southbound CCASS/GGT breadth (`T+1 08:30 HKT`) | `3053.HK` |
+| `hk_southbound_bluechip_v2` | Dynamic (`5%–60%`) | **1W** | 47 HKD-counter Southbound blue chips solved via exact Boyd L1 No-Trade Zone (`w_max=14%`, `gamma=40`, `kappa=0.50`) + Garleanu-Pedersen partial rebalancing (`lambda=0.50`) | `3053.HK` |
+
+Causal daily sleeve NAV & defensive-slack history (`state/bob1_sleeve_history.json`) and monthly allocator state (`state/bob1_allocation_state.json`) automatically bootstrap from local Parquet caches on first run and incrementally mark-to-market thereafter. Staggered 2W `K=2` tranche state (`tranche_state`) carries seamlessly across consecutive plans.
+
+### Legacy Profile: **Hybrid C (`--strategy-profile hybrid-c`)**
+
+Pass `--strategy-profile hybrid-c` (or call `build_weekly_plan(...)` with its backward-compatible Python default `strategy_profile="hybrid-c"`) to reproduce the fixed `35% / 35% / 20% / 10%` v1 composite (`us_macro_allweather_v1` `2W`, `us_sector_quality_mom_v1` `1W`, `hk_etf_southbound_rot_v1` `1W`, `hk_southbound_bluechip_v1` `2W`, with off-week `HELD_2W_FREEZE`). Existing v1 plans (such as `plans/plan_20261126.json`) continue to load and verify SHA-256 unchanged.
 
 ---
 
@@ -66,17 +74,25 @@ Rather than blindly firing market orders at Monday's open, `fundconnect_bot.exec
 - **HKEX Spread Table & Board-Lot Compliance (`hkex_rules.py`)**: Rounds `BUY` limits down and `SELL` limits up onto exact HKEX Spread Table ticks across `0.01..9,995.00 HKD` (Part A equities including HKEX Phase 1 spread tiers, Part B `3053.HK` `0.05` tick, and Part D HKEX equity/gold ETFs) to prevent IBKR `Error 110`, while stripping SEHK leading zeros (`"0003.HK" -> Stock("3", "SEHK", "HKD")`) to prevent IBKR `Error 200`.
 - **Wide-Spread & Halt Guards**: Halted or crossed quotes (`bid <= 0`, `ask <= 0`, or `ask < bid`) trigger `HALTED_OR_NO_QUOTE` and skip safely; spreads wider than `35 bps` (US) or `60 bps` (HK) automatically downgrade orders to `PASSIVE_MID_LIMIT` / `ADAPTIVE_PATIENT`.
 - **Two-Phase Sell-Before-Buy & Bounded Walk-Limit (Live & Zero-Cost Delayed Mode)**: Phase A executes all sells first (including `SGOV.US`) with up to 3 Peg-to-Mid limit reprices capped at `25 bps` max arrival slippage on live quotes before Phase B sizes and caps buys against non-borrowed settled cash. When IBKR serves free 15-minute delayed quotes (`is_delayed=True`), the protective ceiling widens to `25..60 bps` (`15 bps` steps) without clamping to stale 15m bid/ask, while IBKR's server-side `Adaptive` algo (`SMART`) and SEHK matching engine still fill at the **real-time live spread (Price Improvement)** and Phase B reserves the full `60 bps` ceiling in cash capping.
-- **Idempotency**: Open IBKR orders (`openTrades`) and `state/execution_state_<YYYYMMDD>_<US|HK>.json` are reconciled before order creation so re-running a CLI or timer never double-submits orders.
+- **Bidirectional Zero-Margin FX Rebalancing (`--auto-fx-rebalance` & `fx-rebalance`)**: Because BoB #1 dynamically adjusts US/HK market budgets monthly, `execute --auto-fx-rebalance --allow-fx-convert` (and standalone `fundconnect-bot fx-rebalance`) converts excess settled capital in either direction (`USD -> HKD` via `SELL USD.HKD` or `HKD -> USD` via `BUY USD.HKD` on `FXCONV` with automatic `IDEALPRO` fallback on Error 200) whenever the imbalance exceeds `$25,000 USD`. Strict settled-cash guards (`ZERO_MARGIN_FX_GUARD`), `L2-B1` isolation of unsettled `T+2` USD FX proceeds from `T+1` US equity buys, and pre-Phase-B `ExecutionState` FX checkpoints guarantee zero margin borrowing and zero duplicate FX orders across crash retries.
+- **Idempotency**: Open IBKR orders (`openTrades`) and `state/execution_state_<YYYYMMDD>_<US|HK>.json` are reconciled before order creation (and shared between `execute` and `fx-rebalance`) so re-running a CLI or timer never double-submits equity or FX orders.
 
 ---
 
-## 4. CLI Usage & Initial `$1,000,000 SGOV.US` Bootstrap (Zero Margin Interest)
+## 4. CLI Usage, Bidirectional FX & Initial `$1,000,000 SGOV.US` Bootstrap
 
-### Step A — Preview Full Monday Transition Offline
+### Step A — Preview Plans & Bidirectional FX Offline
 
 ```bash
-# Generate immutable weekly plan from cached Parquet datasets (or --refresh-data for live APIs)
-.venv/bin/fundconnect-bot plan --asof 2026-11-13 --from-cache --out-dir plans
+# Generate BoB #1 HRP-Strategic weekly plan from cached Parquet datasets (default --strategy-profile bob1)
+.venv/bin/fundconnect-bot plan --rebalance-day friday --from-cache --out-dir plans --state-dir state
+
+# Generate legacy Hybrid C v1 plan or alternate MinVar-LW allocator
+.venv/bin/fundconnect-bot plan --strategy-profile hybrid-c --asof 2026-11-13 --from-cache --out-dir plans
+.venv/bin/fundconnect-bot plan --strategy-profile bob1 --allocator-mode minvar_lw --from-cache --out-dir plans --state-dir state
+
+# Standalone inter-session settled-cash FX rebalance (dry-run by default; pass --live to submit)
+.venv/bin/fundconnect-bot fx-rebalance --plan plans/latest_plan.json --market auto --dry-run --state-dir state
 
 # Simulate $1,000,000 SGOV.US (9,946 shares) transition under normal AND weekend shock scenarios
 .venv/bin/fundconnect-bot simulate-monday --plan plans/plan_20261113.json
@@ -127,16 +143,16 @@ systemctl --user list-timers 'fundconnect-*'
 If your Linux system uses `cron` with `CRON_TZ` support (note `cli.py` auto-loads `~/.config/fundconnect-bot/env` and `./.env`):
 
 ```cron
-# 1. Monday 08:35 HKT: Refresh IndexOne + Tushare + Cryptoracle and publish plans/latest_plan.json
+# 1. Friday 09:15 HKT: Refresh IndexOne + Tushare + Cryptoracle and publish BoB #1 plans/latest_plan.json
 CRON_TZ=Asia/Hong_Kong
-35 8 * * 1 cd $HOME/fundconnect-ibkr-bot && .venv/bin/fundconnect-bot plan --refresh-data --sync-ibkr-holdings --data-dir data --out-dir plans >> logs/plan.log 2>&1
+15 9 * * 5 cd $HOME/fundconnect-ibkr-bot && .venv/bin/fundconnect-bot plan --strategy-profile bob1 --rebalance-day friday --refresh-data --sync-ibkr-holdings --data-dir data --out-dir plans --state-dir state >> logs/plan.log 2>&1
 
-# 2. Mon-Wed 09:48 HKT: Execute HKEX rebalance on plan.hk_execution_session
-48 9 * * 1-3 cd $HOME/fundconnect-ibkr-bot && .venv/bin/fundconnect-bot execute --plan plans/latest_plan.json --market HK --live --enforce-session-date --state-dir state >> logs/execute-hk.log 2>&1
+# 2. Fri/Mon/Tue 09:48 HKT: Execute HKEX rebalance + settled HKD->USD auto-FX on plan.hk_execution_session
+48 9 * * 1,2,5 cd $HOME/fundconnect-ibkr-bot && .venv/bin/fundconnect-bot execute --plan plans/latest_plan.json --market HK --live --auto-fx-rebalance --allow-fx-convert --enforce-session-date --state-dir state >> logs/execute-hk.log 2>&1
 
-# 3. Mon-Wed 09:48 America/New_York (DST-safe): Execute US SMART rebalance on plan.us_execution_session
+# 3. Fri/Mon/Tue 09:48 America/New_York (DST-safe): Execute US SMART rebalance + settled USD->HKD auto-FX
 CRON_TZ=America/New_York
-48 9 * * 1-3 cd $HOME/fundconnect-ibkr-bot && .venv/bin/fundconnect-bot execute --plan plans/latest_plan.json --market US --live --use-adaptive --enforce-session-date --state-dir state >> logs/execute-us.log 2>&1
+48 9 * * 1,2,5 cd $HOME/fundconnect-ibkr-bot && .venv/bin/fundconnect-bot execute --plan plans/latest_plan.json --market US --live --use-adaptive --auto-fx-rebalance --allow-fx-convert --enforce-session-date --state-dir state >> logs/execute-us.log 2>&1
 ```
 
 ---

@@ -1,4 +1,4 @@
-"""Composite `35% / 35% / 20% / 10%` weekly plan generator and immutable JSON serializer."""
+"""Composite weekly plan generator (`hybrid-c` v1 and BoB #1 HRP-Strategic v2/v4) and immutable JSON serializer."""
 
 from __future__ import annotations
 
@@ -37,15 +37,41 @@ from ..data.indexone import (
 )
 from ..data.tushare import load_hk_tushare_from_cache, refresh_hk_tushare_data
 from ..execution.hkex_rules import get_hk_board_lot, to_ibkr_contract_fields
-from .hk_bluechip import compute_hk_bluechip_targets
-from .hk_etf import compute_hk_etf_targets
-from .us_macro import compute_us_macro_targets
-from .us_quality_mom import compute_us_sqm_targets
+from .hk_bluechip import compute_hk_bluechip_targets, compute_hk_bluechip_v2_targets
+from .hk_etf import compute_hk_etf_targets, compute_hk_etf_v2_targets
+from .portfolio_alloc import (
+    AllocationDecision,
+    AllocationState,
+    SleeveDayRecord,
+    SleeveHistoryStore,
+    bootstrap_sleeve_history_from_cache,
+    compute_bob1_monthly_allocation,
+    load_allocation_state,
+    save_allocation_state,
+    update_or_bootstrap_sleeve_history,
+)
+from .us_macro import compute_us_macro_targets, compute_us_macro_v4_targets
+from .us_quality_mom import compute_us_sqm_targets, compute_us_sqm_v2_targets
 
 WEIGHT_QUANT = Decimal("0.00000001")
 PLAN_SCHEMA_ID = "fundconnect-ibkr-plan/v1"
 _DEFAULT_SLEEVE_WEIGHTS = SleeveWeights()
 _DEFAULT_SLEEVE_CADENCES = SleeveCadences.hybrid_c()
+
+V1_SLEEVE_NAMES: Mapping[str, str] = {
+    "us_macro": "us_macro_allweather_v1",
+    "us_sqm": "us_sector_quality_mom_v1",
+    "hk_etf": "hk_etf_southbound_rot_v1",
+    "hk_bluechip": "hk_southbound_bluechip_v1",
+}
+BOB1_SLEEVE_NAMES: Mapping[str, str] = {
+    "us_macro": "us_macro_allweather_v4",
+    "us_sqm": "us_sector_quality_mom_v2",
+    "hk_etf": "hk_etf_southbound_rot_v2",
+    "hk_bluechip": "hk_southbound_bluechip_v2",
+}
+BOB1_RATTRAY_OVERFLOW_KEY = "bob1_rattray_overflow"
+BOB1_ALLOCATOR_DIAG_KEY = "bob1_portfolio_allocator"
 
 
 def _q_weight(val: Decimal) -> Decimal:
@@ -78,6 +104,30 @@ def _hk_ref_close_on_asof(
     return Decimal(str(sym_bars[asof_date].raw_close))
 
 
+def _extract_sleeve_weights_from_plan(plan: WeeklyPlan) -> SleeveWeights | None:
+    """Parse `SleeveWeights` from either a `hybrid-c` (v1) or `bob1` (v2/v4) `WeeklyPlan`."""
+    sw = plan.sleeve_weights
+    if not sw:
+        return None
+    us_mac = sw.get("us_macro_allweather_v4") or sw.get("us_macro_allweather_v1")
+    us_sqm = sw.get("us_sector_quality_mom_v2") or sw.get("us_sector_quality_mom_v1")
+    hk_etf = sw.get("hk_etf_southbound_rot_v2") or sw.get("hk_etf_southbound_rot_v1")
+    hk_bc = sw.get("hk_southbound_bluechip_v2") or sw.get("hk_southbound_bluechip_v1")
+    if not (us_mac and us_sqm and hk_etf and hk_bc):
+        return None
+    shy_ovf = sw.get("shy_overflow", "0.00")
+    try:
+        return SleeveWeights(
+            us_macro=Decimal(us_mac),
+            us_sqm=Decimal(us_sqm),
+            hk_etf=Decimal(hk_etf),
+            hk_bluechip=Decimal(hk_bc),
+            shy_overflow=Decimal(shy_ovf),
+        )
+    except (ValueError, ArithmeticError):
+        return None
+
+
 @dataclass(frozen=True)
 class LiveSleeveState:
     """Optional live account holdings normalized per sleeve for week-to-week hysteresis."""
@@ -89,35 +139,89 @@ class LiveSleeveState:
     hk_bluechip_weights: Mapping[str, float] | None = None
     hk_bluechip_prev_regime_scale: float | None = None
     previous_plan: WeeklyPlan | None = None
+    us_sqm_weights: Mapping[str, float] | None = None
+    us_macro_tranche_state: Mapping[str, Any] | None = None
+    hk_etf_prev_held_directional: frozenset[str] | None = None
 
     @classmethod
     def from_live_portfolio_weights(
         cls,
         portfolio_weights: Mapping[str, float],
         *,
-        sleeve_weights: SleeveWeights = _DEFAULT_SLEEVE_WEIGHTS,
+        sleeve_weights: SleeveWeights | None = None,
         previous_plan: WeeklyPlan | None = None,
         us_macro_prev_regime: frozenset[str] | None = None,
         hk_bluechip_prev_regime_scale: float | None = None,
+        us_macro_tranche_state: Mapping[str, Any] | None = None,
     ) -> LiveSleeveState:
-        """Map live total-portfolio weights back into per-sleeve relative weights."""
+        """Map live total-portfolio weights back into per-sleeve relative weights.
+
+        Cleanly handles both `hybrid-c` (v1) and `bob1` (v2/v4) plans, dynamically adopting
+        `previous_plan.sleeve_weights` when `sleeve_weights` is omitted, attributing shared
+        `SHY.US` across `us_macro`, `us_sqm`, and `bob1_rattray_overflow`, and carrying forward
+        `us_macro_tranche_state` for Staggered 2W `K=2` tranche alternation.
+        """
+        eff_sw = (
+            sleeve_weights
+            if sleeve_weights is not None
+            else (
+                _extract_sleeve_weights_from_plan(previous_plan)
+                if previous_plan is not None
+                else None
+            )
+            or _DEFAULT_SLEEVE_WEIGHTS
+        )
+
         eff_prev_regime = us_macro_prev_regime
         eff_hk_bc_scale = hk_bluechip_prev_regime_scale
+        eff_tranche_state = us_macro_tranche_state
+        prev_hk_dir: frozenset[str] | None = None
+
         if previous_plan is not None:
-            mac_diag = previous_plan.sleeve_diagnostics.get("us_macro_allweather_v1", {})
-            if eff_prev_regime is None and isinstance(mac_diag, Mapping) and "active_regime" in mac_diag:
-                eff_prev_regime = frozenset(str(x) for x in mac_diag["active_regime"])
-            bc_diag = previous_plan.sleeve_diagnostics.get("hk_southbound_bluechip_v1", {})
-            if eff_hk_bc_scale is None and isinstance(bc_diag, Mapping) and "regime_scale" in bc_diag:
+            mac_diag = (
+                previous_plan.sleeve_diagnostics.get("us_macro_allweather_v4")
+                or previous_plan.sleeve_diagnostics.get("us_macro_allweather_v1")
+                or {}
+            )
+            if isinstance(mac_diag, Mapping):
+                if eff_prev_regime is None and "active_regime" in mac_diag:
+                    eff_prev_regime = frozenset(str(x) for x in mac_diag["active_regime"])
+                if eff_tranche_state is None and isinstance(mac_diag.get("tranche_state"), Mapping):
+                    eff_tranche_state = dict(mac_diag["tranche_state"])
+
+            bc_diag = (
+                previous_plan.sleeve_diagnostics.get("hk_southbound_bluechip_v2")
+                or previous_plan.sleeve_diagnostics.get("hk_southbound_bluechip_v1")
+                or {}
+            )
+            if (
+                eff_hk_bc_scale is None
+                and isinstance(bc_diag, Mapping)
+                and "regime_scale" in bc_diag
+            ):
                 eff_hk_bc_scale = float(bc_diag["regime_scale"])
 
+            etf_diag = (
+                previous_plan.sleeve_diagnostics.get("hk_etf_southbound_rot_v2")
+                or previous_plan.sleeve_diagnostics.get("hk_etf_southbound_rot_v1")
+                or {}
+            )
+            if isinstance(etf_diag, Mapping):
+                raw_dir = etf_diag.get("held_directional")
+                if raw_dir is None:
+                    raw_dir = etf_diag.get("selected")
+                if isinstance(raw_dir, (list, tuple, set, frozenset)):
+                    prev_hk_dir = frozenset(str(x) for x in raw_dir)
+
+        hk_etf_scale = float(eff_sw.hk_etf)
+        hk_bc_scale = float(eff_sw.hk_bluechip)
+        us_mac_scale = float(eff_sw.us_macro)
+        us_sqm_scale = float(eff_sw.us_sqm)
+
+        sqm_held_thresh = min(0.005, 0.01 * us_sqm_scale) if us_sqm_scale > 0 else 0.005
         sqm_held = frozenset(
-            s for s in US_EQUITY_STOCKS if portfolio_weights.get(s, 0.0) > 0.005
+            s for s in US_EQUITY_STOCKS if portfolio_weights.get(s, 0.0) > sqm_held_thresh
         )
-        hk_etf_scale = float(sleeve_weights.hk_etf)
-        hk_bc_scale = float(sleeve_weights.hk_bluechip)
-        us_mac_scale = float(sleeve_weights.us_macro)
-        us_sqm_scale = float(sleeve_weights.us_sqm)
 
         hk_etf_w = {
             s: portfolio_weights[s] / hk_etf_scale
@@ -129,7 +233,39 @@ class LiveSleeveState:
             for s, w in portfolio_weights.items()
             if s.endswith(".HK") and s not in ETF_BOARD_LOTS and w > 0.0 and hk_bc_scale > 0
         }
-        # Reconstruct US Macro sleeve weights including shared SHY.US attribution
+
+        # Shared SHY.US attribution across US Macro, US SQM, and optional Rattray overflow
+        live_shy_total = portfolio_weights.get("SHY.US", 0.0)
+        mac_shy_port = 0.0
+        sqm_shy_port = 0.0
+        if live_shy_total > 0.0:
+            prev_shy_target = (
+                previous_plan.target_map().get("SHY.US") if previous_plan is not None else None
+            )
+            if prev_shy_target is not None and prev_shy_target.portfolio_weight > 0:
+                sc_map = prev_shy_target.sleeve_contributions
+                mac_c = float(
+                    sc_map.get("us_macro_allweather_v4")
+                    or sc_map.get("us_macro_allweather_v1")
+                    or "0"
+                )
+                sqm_c = float(
+                    sc_map.get("us_sector_quality_mom_v2")
+                    or sc_map.get("us_sector_quality_mom_v1")
+                    or "0"
+                )
+                tot_c = float(prev_shy_target.portfolio_weight)
+                if tot_c > 0.0:
+                    mac_shy_port = live_shy_total * (mac_c / tot_c)
+                    sqm_shy_port = live_shy_total * (sqm_c / tot_c)
+            else:
+                sqm_eq_port = sum(portfolio_weights.get(s, 0.0) for s in US_EQUITY_STOCKS)
+                est_sqm_shy_port = min(
+                    live_shy_total, max(0.0, 0.975 * us_sqm_scale - sqm_eq_port)
+                )
+                sqm_shy_port = est_sqm_shy_port
+                mac_shy_port = max(0.0, live_shy_total - est_sqm_shy_port)
+
         us_mac_w: dict[str, float] | None = None
         if eff_prev_regime is not None and us_mac_scale > 0:
             us_mac_w = {
@@ -137,23 +273,17 @@ class LiveSleeveState:
                 for s in US_MACRO_ETFS
                 if s != "SHY.US" and portfolio_weights.get(s, 0.0) > 0.0
             }
-            live_shy_total = portfolio_weights.get("SHY.US", 0.0)
-            if live_shy_total > 0.0:
-                prev_shy_target = (
-                    previous_plan.target_map().get("SHY.US") if previous_plan is not None else None
-                )
-                if prev_shy_target is not None and prev_shy_target.portfolio_weight > 0:
-                    mac_c = float(
-                        prev_shy_target.sleeve_contributions.get("us_macro_allweather_v1", "0")
-                    )
-                    tot_c = float(prev_shy_target.portfolio_weight)
-                    mac_shy_port = live_shy_total * (mac_c / tot_c) if tot_c > 0 else 0.0
-                else:
-                    sqm_eq_port = sum(portfolio_weights.get(s, 0.0) for s in US_EQUITY_STOCKS)
-                    est_sqm_shy_port = max(0.0, 0.975 * us_sqm_scale - sqm_eq_port)
-                    mac_shy_port = max(0.0, live_shy_total - est_sqm_shy_port)
-                if mac_shy_port > 0.0:
-                    us_mac_w["SHY.US"] = min(0.975, mac_shy_port / us_mac_scale)
+            if mac_shy_port > 0.0:
+                us_mac_w["SHY.US"] = min(0.975, mac_shy_port / us_mac_scale)
+
+        us_sqm_w: dict[str, float] = {}
+        if us_sqm_scale > 0:
+            for s in US_EQUITY_STOCKS:
+                pw_s = portfolio_weights.get(s, 0.0)
+                if pw_s > 0.0:
+                    us_sqm_w[s] = pw_s / us_sqm_scale
+            if sqm_shy_port > 0.0:
+                us_sqm_w["SHY.US"] = min(0.975, sqm_shy_port / us_sqm_scale)
 
         return cls(
             us_macro_weights=us_mac_w,
@@ -163,6 +293,9 @@ class LiveSleeveState:
             hk_bluechip_weights=hk_bc_w or None,
             hk_bluechip_prev_regime_scale=eff_hk_bc_scale,
             previous_plan=previous_plan,
+            us_sqm_weights=us_sqm_w or None,
+            us_macro_tranche_state=eff_tranche_state,
+            hk_etf_prev_held_directional=prev_hk_dir if hk_etf_w else None,
         )
 
 
@@ -272,7 +405,13 @@ class WeeklyPlan:
 _DEFAULT_LIVE_STATE = LiveSleeveState()
 
 
-def _cadence_profile_name(cadences: SleeveCadences) -> str:
+def _cadence_profile_name(
+    cadences: SleeveCadences,
+    *,
+    strategy_profile: Literal["hybrid-c", "bob1"] = "hybrid-c",
+) -> str:
+    if strategy_profile == "bob1" and cadences == SleeveCadences.bob1():
+        return "bob1_1w_stag2w"
     if cadences == SleeveCadences.hybrid_c():
         return "hybrid_c"
     if cadences == SleeveCadences.uniform_1w():
@@ -378,6 +517,59 @@ def _eval_or_freeze_sleeve(
     return weights, diag
 
 
+def _resolve_prev_allocation_state(
+    target_asof: date,
+    *,
+    previous_plan: WeeklyPlan | None,
+    state_dir: Path | None,
+    allocator_mode: Literal["hrp_strategic", "minvar_lw"],
+) -> AllocationState | None:
+    """Resolve strictly older PIT-causal `AllocationState` from `previous_plan` or `state_dir`.
+
+    When `state_dir/bob1_allocation_state.json` was already written on `target_asof` itself
+    (same-day re-run with `previous_plan=None`), unwraps `loaded.prior_allocation_state()` so
+    re-evaluation reproduces identical weights, `action`, `max_drift`, and `plan_sha256` without
+    bypassing the 3% monthly drift band.
+    """
+    if previous_plan is not None and previous_plan.asof_date < target_asof:
+        alloc_diag = previous_plan.sleeve_diagnostics.get(BOB1_ALLOCATOR_DIAG_KEY)
+        if isinstance(alloc_diag, Mapping) and isinstance(
+            alloc_diag.get("allocation_state"), Mapping
+        ):
+            try:
+                cand = AllocationState.from_dict(alloc_diag["allocation_state"])
+            except ValueError:
+                cand = None
+            if cand is not None and cand.allocator_mode == allocator_mode:
+                return cand
+
+    if state_dir is not None:
+        alloc_path = state_dir / "bob1_allocation_state.json"
+        loaded = load_allocation_state(alloc_path)
+        if loaded is not None and loaded.allocator_mode == allocator_mode:
+            if loaded.last_eval_asof is None:
+                return loaded
+            loaded_asof = date.fromisoformat(loaded.last_eval_asof)
+            if loaded_asof < target_asof:
+                return loaded
+            if loaded_asof == target_asof:
+                try:
+                    prior = loaded.prior_allocation_state()
+                except ValueError:
+                    return None
+                if (
+                    prior is not None
+                    and prior.allocator_mode == allocator_mode
+                    and (
+                        prior.last_eval_asof is None
+                        or date.fromisoformat(prior.last_eval_asof) < target_asof
+                    )
+                ):
+                    return prior
+                return None
+    return None
+
+
 def build_weekly_plan(
     *,
     asof_date: date | None = None,
@@ -385,14 +577,17 @@ def build_weekly_plan(
     data_dir: Path = Path("data"),
     us_cache_dir: Path | None = None,
     hk_cache_dir: Path | None = None,
-    sleeve_weights: SleeveWeights = _DEFAULT_SLEEVE_WEIGHTS,
+    sleeve_weights: SleeveWeights | None = None,
     live_state: LiveSleeveState = _DEFAULT_LIVE_STATE,
-    cadences: SleeveCadences = _DEFAULT_SLEEVE_CADENCES,
+    cadences: SleeveCadences | None = None,
     rebalance_day: Literal["monday", "friday"] = "monday",
     previous_plan: WeeklyPlan | None = None,
     generated_at_utc: datetime | None = None,
+    strategy_profile: Literal["hybrid-c", "bob1"] = "hybrid-c",
+    allocator_mode: Literal["hrp_strategic", "minvar_lw"] = "hrp_strategic",
+    state_dir: Path | None = None,
 ) -> WeeklyPlan:
-    """Compute immutable weekly execution plan across all 4 strategies."""
+    """Compute immutable weekly execution plan across all 4 strategies (`hybrid-c` v1 or `bob1`)."""
     eff_us_cache = us_cache_dir or data_dir
     eff_hk_cache = hk_cache_dir or data_dir
 
@@ -444,7 +639,6 @@ def build_weekly_plan(
         "HK", scheduled_monday, hk_open_dates=hk_open_set
     )
 
-    # 1. Run 4 sleeve engines (honoring Hybrid C / custom per-sleeve cadences)
     eff_prev_plan = previous_plan if previous_plan is not None else live_state.previous_plan
     active_us_symbols = {
         sym
@@ -455,86 +649,336 @@ def build_weekly_plan(
         sym for sym, sym_bars in hk_bars.items() if sym_bars and hk_asof in sym_bars
     }
 
-    w_us_macro, diag_us_macro = _eval_or_freeze_sleeve(
-        "us_macro_allweather_v1",
-        target_asof=us_asof,
-        cadence_weeks=cadences.us_macro_weeks,
-        previous_plan=eff_prev_plan,
-        active_symbols_on_asof=active_us_symbols,
-        default_sleeve_weight=sleeve_weights.us_macro,
-        compute_fn=lambda: compute_us_macro_targets(
-            us_asof,
-            us_data.eod_by_symbol,
-            crypto_rows,
-            actual_sleeve_weights=live_state.us_macro_weights,
-            prev_active_regime=live_state.us_macro_prev_regime,
-        ),
-    )
-    w_us_sqm, diag_us_sqm = _eval_or_freeze_sleeve(
-        "us_sector_quality_mom_v1",
-        target_asof=us_asof,
-        cadence_weeks=cadences.us_sqm_weeks,
-        previous_plan=eff_prev_plan,
-        active_symbols_on_asof=active_us_symbols,
-        default_sleeve_weight=sleeve_weights.us_sqm,
-        compute_fn=lambda: compute_us_sqm_targets(
-            us_asof,
-            us_data.eod_by_symbol,
-            us_data.fundamentals_rows,
-            held_stocks=live_state.us_sqm_held_stocks,
-        ),
-    )
-    w_hk_etf, diag_hk_etf = _eval_or_freeze_sleeve(
-        "hk_etf_southbound_rot_v1",
-        target_asof=hk_asof,
-        cadence_weeks=cadences.hk_etf_weeks,
-        previous_plan=eff_prev_plan,
-        active_symbols_on_asof=active_hk_symbols,
-        default_sleeve_weight=sleeve_weights.hk_etf,
-        compute_fn=lambda: compute_hk_etf_targets(
-            hk_asof,
-            hk_sessions,
-            hk_next_sess,
-            hk_bars,
-            hk_ts.hk_hold_rows,
-            hk_ts.ggt_rows,
-            actual_sleeve_weights=live_state.hk_etf_weights,
-        ),
-    )
-    w_hk_bc, diag_hk_bc = _eval_or_freeze_sleeve(
-        "hk_southbound_bluechip_v1",
-        target_asof=hk_asof,
-        cadence_weeks=cadences.hk_bluechip_weeks,
-        previous_plan=eff_prev_plan,
-        active_symbols_on_asof=active_hk_symbols,
-        default_sleeve_weight=sleeve_weights.hk_bluechip,
-        compute_fn=lambda: compute_hk_bluechip_targets(
-            hk_asof,
-            hk_sessions,
-            hk_next_sess,
-            hk_bars,
-            hk_ts.hk_hold_rows,
-            hk_ts.ggt_rows,
-            actual_sleeve_weights=live_state.hk_bluechip_weights,
-            prev_regime_scale=live_state.hk_bluechip_prev_regime_scale,
-        ),
-    )
-
-    # 2. Combine with 35% / 35% / 20% / 10% sleeve weights
     combined_raw: dict[str, Decimal] = {}
     contribs: dict[str, dict[str, str]] = {}
+    plan_sleeve_weights: dict[str, str]
+    plan_diagnostics: dict[str, Any]
 
-    sleeve_outputs = (
-        ("us_macro_allweather_v1", sleeve_weights.us_macro, w_us_macro),
-        ("us_sector_quality_mom_v1", sleeve_weights.us_sqm, w_us_sqm),
-        ("hk_etf_southbound_rot_v1", sleeve_weights.hk_etf, w_hk_etf),
-        ("hk_southbound_bluechip_v1", sleeve_weights.hk_bluechip, w_hk_bc),
-    )
-    for sleeve_name, s_mult, s_map in sleeve_outputs:
-        for sym, sw in sorted(s_map.items()):
-            contrib = s_mult * sw
-            combined_raw[sym] = combined_raw.get(sym, Decimal(0)) + contrib
-            contribs.setdefault(sym, {})[sleeve_name] = f"{_q_weight(contrib):.8f}"
+    if strategy_profile == "bob1":
+        eff_cadences = cadences if cadences is not None else SleeveCadences.bob1()
+        history_store: SleeveHistoryStore | None = None
+        alloc_decision: AllocationDecision | None = None
+
+        if sleeve_weights is not None:
+            eff_sleeve_weights = sleeve_weights
+            allocator_diag: dict[str, Any] = {
+                "asof_date": target_asof.isoformat(),
+                "eval_month": f"{target_asof.year:04d}-{target_asof.month:02d}",
+                "mode": allocator_mode,
+                "allocator_mode": allocator_mode,
+                "action": "EXPLICIT_OVERRIDE",
+                "last_eval_month": f"{target_asof.year:04d}-{target_asof.month:02d}",
+                "rebalanced": False,
+                "shy_overflow_weight": f"{eff_sleeve_weights.shy_overflow:.8f}",
+                "us_target_budget": f"{eff_sleeve_weights.us_total:.8f}",
+                "hk_target_budget": f"{eff_sleeve_weights.hk_total:.8f}",
+            }
+        else:
+            if state_dir is not None:
+                history_store = update_or_bootstrap_sleeve_history(
+                    target_asof,
+                    state_path=state_dir / "bob1_sleeve_history.json",
+                    data_dir=data_dir,
+                    us_cache_dir=eff_us_cache,
+                    hk_cache_dir=eff_hk_cache,
+                    persist=False,
+                )
+                # Canonicalize records to on-disk JSON precision so initial bootstrap/advance
+                # and same-day disk reload yield bit-for-bit identical allocator weights & SHA-256.
+                history_store.records = [
+                    SleeveDayRecord.from_dict(r.to_dict()) for r in history_store.records
+                ]
+            else:
+                history_store = bootstrap_sleeve_history_from_cache(
+                    target_asof,
+                    data_dir=data_dir,
+                    us_cache_dir=eff_us_cache,
+                    hk_cache_dir=eff_hk_cache,
+                )
+            prev_alloc_state = _resolve_prev_allocation_state(
+                target_asof,
+                previous_plan=eff_prev_plan,
+                state_dir=state_dir,
+                allocator_mode=allocator_mode,
+            )
+            alloc_decision = compute_bob1_monthly_allocation(
+                target_asof,
+                history_store,
+                prev_alloc_state,
+                mode=allocator_mode,
+            )
+            eff_sleeve_weights = SleeveWeights(
+                us_macro=alloc_decision.sleeve_weights["us_macro"],
+                us_sqm=alloc_decision.sleeve_weights["us_sqm"],
+                hk_etf=alloc_decision.sleeve_weights["hk_etf"],
+                hk_bluechip=alloc_decision.sleeve_weights["hk_bluechip"],
+                shy_overflow=alloc_decision.shy_overflow_weight,
+            )
+            allocator_diag = {
+                **alloc_decision.diagnostics,
+                "allocator_mode": allocator_mode,
+                "last_eval_month": alloc_decision.updated_state.last_eval_month,
+                "rebalanced": alloc_decision.diagnostics.get("action")
+                in ("INITIALIZED", "REBALANCED"),
+                "shy_overflow_weight": f"{alloc_decision.shy_overflow_weight:.8f}",
+                "us_target_budget": f"{eff_sleeve_weights.us_total:.8f}",
+                "hk_target_budget": f"{eff_sleeve_weights.hk_total:.8f}",
+                "allocation_state": alloc_decision.updated_state.to_dict(),
+            }
+
+        eff_tranche_state = live_state.us_macro_tranche_state
+        eff_us_mac_prev_regime = live_state.us_macro_prev_regime
+        if eff_prev_plan is not None:
+            prev_mac_v4 = eff_prev_plan.sleeve_diagnostics.get("us_macro_allweather_v4")
+            if isinstance(prev_mac_v4, Mapping):
+                if eff_tranche_state is None and isinstance(
+                    prev_mac_v4.get("tranche_state"), Mapping
+                ):
+                    eff_tranche_state = dict(prev_mac_v4["tranche_state"])
+                if (
+                    eff_us_mac_prev_regime is None
+                    and live_state.us_macro_weights is not None
+                    and "active_regime" in prev_mac_v4
+                ):
+                    eff_us_mac_prev_regime = frozenset(str(x) for x in prev_mac_v4["active_regime"])
+
+        w_us_macro, diag_us_macro = _eval_or_freeze_sleeve(
+            "us_macro_allweather_v4",
+            target_asof=us_asof,
+            cadence_weeks=eff_cadences.us_macro_weeks,
+            previous_plan=eff_prev_plan,
+            active_symbols_on_asof=active_us_symbols,
+            default_sleeve_weight=eff_sleeve_weights.us_macro,
+            compute_fn=lambda: compute_us_macro_v4_targets(
+                us_asof,
+                us_data.eod_by_symbol,
+                crypto_rows,
+                tranche_state=eff_tranche_state,
+                actual_sleeve_weights=live_state.us_macro_weights,
+                prev_active_regime=eff_us_mac_prev_regime,
+            ),
+        )
+        w_us_sqm, diag_us_sqm = _eval_or_freeze_sleeve(
+            "us_sector_quality_mom_v2",
+            target_asof=us_asof,
+            cadence_weeks=eff_cadences.us_sqm_weeks,
+            previous_plan=eff_prev_plan,
+            active_symbols_on_asof=active_us_symbols,
+            default_sleeve_weight=eff_sleeve_weights.us_sqm,
+            compute_fn=lambda: compute_us_sqm_v2_targets(
+                us_asof,
+                us_data.eod_by_symbol,
+                us_data.fundamentals_rows,
+                held_stocks=live_state.us_sqm_held_stocks,
+                actual_sleeve_weights=live_state.us_sqm_weights,
+            ),
+        )
+        w_hk_etf, diag_hk_etf = _eval_or_freeze_sleeve(
+            "hk_etf_southbound_rot_v2",
+            target_asof=hk_asof,
+            cadence_weeks=eff_cadences.hk_etf_weeks,
+            previous_plan=eff_prev_plan,
+            active_symbols_on_asof=active_hk_symbols,
+            default_sleeve_weight=eff_sleeve_weights.hk_etf,
+            compute_fn=lambda: compute_hk_etf_v2_targets(
+                hk_asof,
+                hk_sessions,
+                hk_next_sess,
+                hk_bars,
+                hk_ts.hk_hold_rows,
+                hk_ts.ggt_rows,
+                actual_sleeve_weights=live_state.hk_etf_weights,
+                prev_held_directional=live_state.hk_etf_prev_held_directional,
+            ),
+        )
+        w_hk_bc, diag_hk_bc = _eval_or_freeze_sleeve(
+            "hk_southbound_bluechip_v2",
+            target_asof=hk_asof,
+            cadence_weeks=eff_cadences.hk_bluechip_weeks,
+            previous_plan=eff_prev_plan,
+            active_symbols_on_asof=active_hk_symbols,
+            default_sleeve_weight=eff_sleeve_weights.hk_bluechip,
+            compute_fn=lambda: compute_hk_bluechip_v2_targets(
+                hk_asof,
+                hk_sessions,
+                hk_next_sess,
+                hk_bars,
+                hk_ts.hk_hold_rows,
+                hk_ts.ggt_rows,
+                actual_sleeve_weights=live_state.hk_bluechip_weights,
+            ),
+        )
+
+        # Persist causal sleeve history & monthly allocation state only under explicit `state_dir`
+        if state_dir is not None:
+            if history_store is not None and (
+                history_store.last_date is None or target_asof >= history_store.last_date
+            ):
+                if history_store.records:
+                    cur_nav_map = history_store.records[-1].nav
+                    latest_targets = {
+                        "us_macro": w_us_macro,
+                        "us_sqm": w_us_sqm,
+                        "hk_etf": w_hk_etf,
+                        "hk_bluechip": w_hk_bc,
+                    }
+                    for canon_k, w_map in latest_targets.items():
+                        clean_w = {
+                            str(s): round(float(w), 8)
+                            for s, w in sorted(w_map.items())
+                            if float(w) > 0.0
+                        }
+                        history_store.last_holdings[canon_k] = {
+                            "asof": target_asof.isoformat(),
+                            "nav": round(float(cur_nav_map[canon_k]), 8),
+                            "weights": clean_w,
+                            "cash": round(max(0.0, 1.0 - sum(clean_w.values())), 8),
+                        }
+                history_store.save(state_dir / "bob1_sleeve_history.json")
+            if alloc_decision is not None:
+                alloc_state_path = state_dir / "bob1_allocation_state.json"
+                existing_alloc = load_allocation_state(alloc_state_path)
+                if (
+                    existing_alloc is None
+                    or existing_alloc.last_eval_asof is None
+                    or existing_alloc.last_eval_asof <= target_asof.isoformat()
+                ):
+                    save_allocation_state(alloc_decision.updated_state, alloc_state_path)
+
+        sleeve_outputs = (
+            ("us_macro_allweather_v4", eff_sleeve_weights.us_macro, w_us_macro),
+            ("us_sector_quality_mom_v2", eff_sleeve_weights.us_sqm, w_us_sqm),
+            ("hk_etf_southbound_rot_v2", eff_sleeve_weights.hk_etf, w_hk_etf),
+            ("hk_southbound_bluechip_v2", eff_sleeve_weights.hk_bluechip, w_hk_bc),
+        )
+        for sleeve_name, s_mult, s_map in sleeve_outputs:
+            for sym, sw in sorted(s_map.items()):
+                contrib = s_mult * sw
+                combined_raw[sym] = combined_raw.get(sym, Decimal(0)) + contrib
+                contribs.setdefault(sym, {})[sleeve_name] = f"{_q_weight(contrib):.8f}"
+
+        if eff_sleeve_weights.shy_overflow > Decimal(0):
+            ovf_contrib = eff_sleeve_weights.shy_overflow
+            combined_raw[US_DEFENSIVE_SYMBOL] = (
+                combined_raw.get(US_DEFENSIVE_SYMBOL, Decimal(0)) + ovf_contrib
+            )
+            contribs.setdefault(US_DEFENSIVE_SYMBOL, {})[BOB1_RATTRAY_OVERFLOW_KEY] = (
+                f"{_q_weight(ovf_contrib):.8f}"
+            )
+
+        plan_sleeve_weights = {
+            "us_macro_allweather_v4": f"{eff_sleeve_weights.us_macro:.8f}",
+            "us_sector_quality_mom_v2": f"{eff_sleeve_weights.us_sqm:.8f}",
+            "hk_etf_southbound_rot_v2": f"{eff_sleeve_weights.hk_etf:.8f}",
+            "hk_southbound_bluechip_v2": f"{eff_sleeve_weights.hk_bluechip:.8f}",
+        }
+        if eff_sleeve_weights.shy_overflow > Decimal(0):
+            plan_sleeve_weights["shy_overflow"] = f"{eff_sleeve_weights.shy_overflow:.8f}"
+
+        plan_diagnostics = {
+            "us_macro_allweather_v4": diag_us_macro,
+            "us_sector_quality_mom_v2": diag_us_sqm,
+            "hk_etf_southbound_rot_v2": diag_hk_etf,
+            "hk_southbound_bluechip_v2": diag_hk_bc,
+            BOB1_ALLOCATOR_DIAG_KEY: allocator_diag,
+        }
+    else:
+        eff_sleeve_weights = (
+            sleeve_weights if sleeve_weights is not None else _DEFAULT_SLEEVE_WEIGHTS
+        )
+        eff_cadences = cadences if cadences is not None else _DEFAULT_SLEEVE_CADENCES
+
+        # 1. Run 4 v1 sleeve engines (honoring Hybrid C / custom per-sleeve cadences)
+        w_us_macro, diag_us_macro = _eval_or_freeze_sleeve(
+            "us_macro_allweather_v1",
+            target_asof=us_asof,
+            cadence_weeks=eff_cadences.us_macro_weeks,
+            previous_plan=eff_prev_plan,
+            active_symbols_on_asof=active_us_symbols,
+            default_sleeve_weight=eff_sleeve_weights.us_macro,
+            compute_fn=lambda: compute_us_macro_targets(
+                us_asof,
+                us_data.eod_by_symbol,
+                crypto_rows,
+                actual_sleeve_weights=live_state.us_macro_weights,
+                prev_active_regime=live_state.us_macro_prev_regime,
+            ),
+        )
+        w_us_sqm, diag_us_sqm = _eval_or_freeze_sleeve(
+            "us_sector_quality_mom_v1",
+            target_asof=us_asof,
+            cadence_weeks=eff_cadences.us_sqm_weeks,
+            previous_plan=eff_prev_plan,
+            active_symbols_on_asof=active_us_symbols,
+            default_sleeve_weight=eff_sleeve_weights.us_sqm,
+            compute_fn=lambda: compute_us_sqm_targets(
+                us_asof,
+                us_data.eod_by_symbol,
+                us_data.fundamentals_rows,
+                held_stocks=live_state.us_sqm_held_stocks,
+            ),
+        )
+        w_hk_etf, diag_hk_etf = _eval_or_freeze_sleeve(
+            "hk_etf_southbound_rot_v1",
+            target_asof=hk_asof,
+            cadence_weeks=eff_cadences.hk_etf_weeks,
+            previous_plan=eff_prev_plan,
+            active_symbols_on_asof=active_hk_symbols,
+            default_sleeve_weight=eff_sleeve_weights.hk_etf,
+            compute_fn=lambda: compute_hk_etf_targets(
+                hk_asof,
+                hk_sessions,
+                hk_next_sess,
+                hk_bars,
+                hk_ts.hk_hold_rows,
+                hk_ts.ggt_rows,
+                actual_sleeve_weights=live_state.hk_etf_weights,
+            ),
+        )
+        w_hk_bc, diag_hk_bc = _eval_or_freeze_sleeve(
+            "hk_southbound_bluechip_v1",
+            target_asof=hk_asof,
+            cadence_weeks=eff_cadences.hk_bluechip_weeks,
+            previous_plan=eff_prev_plan,
+            active_symbols_on_asof=active_hk_symbols,
+            default_sleeve_weight=eff_sleeve_weights.hk_bluechip,
+            compute_fn=lambda: compute_hk_bluechip_targets(
+                hk_asof,
+                hk_sessions,
+                hk_next_sess,
+                hk_bars,
+                hk_ts.hk_hold_rows,
+                hk_ts.ggt_rows,
+                actual_sleeve_weights=live_state.hk_bluechip_weights,
+                prev_regime_scale=live_state.hk_bluechip_prev_regime_scale,
+            ),
+        )
+
+        # 2. Combine with 35% / 35% / 20% / 10% sleeve weights
+        sleeve_outputs = (
+            ("us_macro_allweather_v1", eff_sleeve_weights.us_macro, w_us_macro),
+            ("us_sector_quality_mom_v1", eff_sleeve_weights.us_sqm, w_us_sqm),
+            ("hk_etf_southbound_rot_v1", eff_sleeve_weights.hk_etf, w_hk_etf),
+            ("hk_southbound_bluechip_v1", eff_sleeve_weights.hk_bluechip, w_hk_bc),
+        )
+        for sleeve_name, s_mult, s_map in sleeve_outputs:
+            for sym, sw in sorted(s_map.items()):
+                contrib = s_mult * sw
+                combined_raw[sym] = combined_raw.get(sym, Decimal(0)) + contrib
+                contribs.setdefault(sym, {})[sleeve_name] = f"{_q_weight(contrib):.8f}"
+
+        plan_sleeve_weights = {
+            "us_macro_allweather_v1": f"{eff_sleeve_weights.us_macro:.4f}",
+            "us_sector_quality_mom_v1": f"{eff_sleeve_weights.us_sqm:.4f}",
+            "hk_etf_southbound_rot_v1": f"{eff_sleeve_weights.hk_etf:.4f}",
+            "hk_southbound_bluechip_v1": f"{eff_sleeve_weights.hk_bluechip:.4f}",
+        }
+        plan_diagnostics = {
+            "us_macro_allweather_v1": diag_us_macro,
+            "us_sector_quality_mom_v1": diag_us_sqm,
+            "hk_etf_southbound_rot_v1": diag_hk_etf,
+            "hk_southbound_bluechip_v1": diag_hk_bc,
+        }
 
     targets_list: list[PlanTarget] = []
     for sym in sorted(combined_raw):
@@ -582,6 +1026,34 @@ def build_weekly_plan(
     hk_mm_ref = _hk_ref_close_on_asof(hk_bars, HK_DEFENSIVE_SYMBOL, hk_asof)
     gen_ts = (generated_at_utc or datetime.now(UTC)).isoformat()
 
+    if strategy_profile == "bob1":
+        plan_summary: dict[str, str] = {
+            "strategy_profile": "bob1",
+            "allocator_mode": allocator_mode,
+            "cadence_profile": _cadence_profile_name(eff_cadences, strategy_profile="bob1"),
+            "us_target_budget_weight": f"{eff_sleeve_weights.us_total:.8f}",
+            "hk_target_budget_weight": f"{eff_sleeve_weights.hk_total:.8f}",
+            "shy_overflow_weight": f"{eff_sleeve_weights.shy_overflow:.8f}",
+            "us_invested_weight": f"{us_sum:.8f}",
+            "us_cash_buffer_weight": f"{(eff_sleeve_weights.us_total - us_sum):.8f}",
+            "hk_invested_weight": f"{hk_sum:.8f}",
+            "hk_cash_buffer_weight": f"{(eff_sleeve_weights.hk_total - hk_sum):.8f}",
+            "total_invested_weight": f"{total_invested:.8f}",
+            "total_cash_buffer_weight": f"{(Decimal('1.00') - total_invested):.8f}",
+            "target_instrument_count": str(len(targets_list)),
+        }
+    else:
+        plan_summary = {
+            "cadence_profile": _cadence_profile_name(eff_cadences, strategy_profile="hybrid-c"),
+            "us_invested_weight": f"{us_sum:.8f}",
+            "us_cash_buffer_weight": f"{(eff_sleeve_weights.us_total - us_sum):.8f}",
+            "hk_invested_weight": f"{hk_sum:.8f}",
+            "hk_cash_buffer_weight": f"{(eff_sleeve_weights.hk_total - hk_sum):.8f}",
+            "total_invested_weight": f"{total_invested:.8f}",
+            "total_cash_buffer_weight": f"{(Decimal('1.00') - total_invested):.8f}",
+            "target_instrument_count": str(len(targets_list)),
+        }
+
     draft = WeeklyPlan(
         schema_id=PLAN_SCHEMA_ID,
         generated_at_utc=gen_ts,
@@ -592,24 +1064,14 @@ def build_weekly_plan(
         us_open_hkt=us_open_in_hkt(us_exec_day).isoformat(),
         hk_execution_session=hk_exec_day,
         hk_deferred_holiday=hk_deferred,
-        sleeve_weights={
-            "us_macro_allweather_v1": f"{sleeve_weights.us_macro:.4f}",
-            "us_sector_quality_mom_v1": f"{sleeve_weights.us_sqm:.4f}",
-            "hk_etf_southbound_rot_v1": f"{sleeve_weights.hk_etf:.4f}",
-            "hk_southbound_bluechip_v1": f"{sleeve_weights.hk_bluechip:.4f}",
-        },
+        sleeve_weights=plan_sleeve_weights,
         defensive_fallbacks={"US": US_DEFENSIVE_SYMBOL, "HK": HK_DEFENSIVE_SYMBOL},
         defensive_ref_closes={
             US_DEFENSIVE_SYMBOL: str(shy_ref),
             HK_DEFENSIVE_SYMBOL: str(hk_mm_ref),
         },
         targets=tuple(targets_list),
-        sleeve_diagnostics={
-            "us_macro_allweather_v1": diag_us_macro,
-            "us_sector_quality_mom_v1": diag_us_sqm,
-            "hk_etf_southbound_rot_v1": diag_hk_etf,
-            "hk_southbound_bluechip_v1": diag_hk_bc,
-        },
+        sleeve_diagnostics=plan_diagnostics,
         provenance_digests={
             "us_eod_sha256": us_data.eod_sha256,
             "us_fundamentals_sha256": us_data.fundamentals_sha256,
@@ -617,16 +1079,7 @@ def build_weekly_plan(
             "hk_eod_sha256": hk_eod_sha,
             **hk_ts.digests,
         },
-        summary={
-            "cadence_profile": _cadence_profile_name(cadences),
-            "us_invested_weight": f"{us_sum:.8f}",
-            "us_cash_buffer_weight": f"{(sleeve_weights.us_total - us_sum):.8f}",
-            "hk_invested_weight": f"{hk_sum:.8f}",
-            "hk_cash_buffer_weight": f"{(sleeve_weights.hk_total - hk_sum):.8f}",
-            "total_invested_weight": f"{total_invested:.8f}",
-            "total_cash_buffer_weight": f"{(Decimal('1.00') - total_invested):.8f}",
-            "target_instrument_count": str(len(targets_list)),
-        },
+        summary=plan_summary,
     )
     digest = hashlib.sha256(_canonical_json_bytes(draft.to_dict_without_hash())).hexdigest()
     return WeeklyPlan(**{**draft.__dict__, "plan_sha256": digest})

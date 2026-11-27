@@ -31,7 +31,9 @@ from .execution.broker import (
 from .execution.hkex_rules import round_market_price
 from .execution.policy import (
     ExecutionReport,
+    FxRebalanceReport,
     compute_portfolio_equity_usd,
+    execute_fx_rebalance_only,
     execute_market_rebalance,
 )
 from .strategies.composite import (
@@ -126,14 +128,44 @@ def _synthetic_quote(
 
 
 def _format_plan_markdown(plan: WeeklyPlan) -> str:
+    strategy_profile = plan.summary.get("strategy_profile", "hybrid-c")
     cadence_profile = plan.summary.get("cadence_profile", "hybrid_c")
-    cadence_parts: list[str] = []
-    for sleeve_name in (
+
+    preferred_weight_order = (
+        "us_macro_allweather_v4",
+        "us_sector_quality_mom_v2",
+        "hk_etf_southbound_rot_v2",
+        "hk_southbound_bluechip_v2",
+        "shy_overflow",
         "us_macro_allweather_v1",
         "us_sector_quality_mom_v1",
         "hk_etf_southbound_rot_v1",
         "hk_southbound_bluechip_v1",
-    ):
+    )
+    ordered_weight_keys = [k for k in preferred_weight_order if k in plan.sleeve_weights] + [
+        k for k in sorted(plan.sleeve_weights) if k not in preferred_weight_order
+    ]
+    weight_parts = [
+        f"`{Decimal(plan.sleeve_weights[k]):.2%} {k}`" for k in ordered_weight_keys
+    ]
+    weight_line = (
+        " + ".join(weight_parts)
+        if weight_parts
+        else "`35.00% us_macro_allweather_v1` + `35.00% us_sector_quality_mom_v1` + `20.00% hk_etf_southbound_rot_v1` + `10.00% hk_southbound_bluechip_v1`"
+    )
+
+    cadence_keys = (
+        "us_macro_allweather_v4",
+        "us_sector_quality_mom_v2",
+        "hk_etf_southbound_rot_v2",
+        "hk_southbound_bluechip_v2",
+        "us_macro_allweather_v1",
+        "us_sector_quality_mom_v1",
+        "hk_etf_southbound_rot_v1",
+        "hk_southbound_bluechip_v1",
+    )
+    cadence_parts: list[str] = []
+    for sleeve_name in cadence_keys:
         s_diag = plan.sleeve_diagnostics.get(sleeve_name)
         if isinstance(s_diag, Mapping) and (
             "cadence_weeks" in s_diag or "cadence_action" in s_diag
@@ -141,15 +173,55 @@ def _format_plan_markdown(plan: WeeklyPlan) -> str:
             cw = s_diag.get("cadence_weeks", 1)
             act = s_diag.get("cadence_action", "EVALUATED")
             cadence_parts.append(f"`{sleeve_name}` (`{cw}W` {act})")
+
+    allocator_lines: list[str] = []
+    alloc_diag = plan.sleeve_diagnostics.get("bob1_portfolio_allocator")
+    if isinstance(alloc_diag, Mapping):
+        alloc_mode = str(
+            alloc_diag.get("allocator_mode")
+            or alloc_diag.get("mode")
+            or plan.summary.get("allocator_mode", "hrp_strategic")
+        )
+        alloc_action = str(alloc_diag.get("action", "EVALUATED"))
+        last_eval_month = str(
+            alloc_diag.get("last_eval_month") or alloc_diag.get("eval_month") or "N/A"
+        )
+        rebalanced_flag = bool(alloc_diag.get("rebalanced", False))
+        shy_ovf = Decimal(
+            str(
+                alloc_diag.get("shy_overflow_weight")
+                or plan.summary.get("shy_overflow_weight", "0")
+            )
+        )
+        us_budget = Decimal(
+            str(
+                alloc_diag.get("us_target_budget")
+                or plan.summary.get("us_target_budget_weight", "0")
+            )
+        )
+        hk_budget = Decimal(
+            str(
+                alloc_diag.get("hk_target_budget")
+                or plan.summary.get("hk_target_budget_weight", "0")
+            )
+        )
+        allocator_lines.append(
+            f"- **BoB #1 组合配置器 (`{alloc_mode}`)**: action=`{alloc_action}`, "
+            f"`last_eval_month={last_eval_month}`, `rebalanced={rebalanced_flag}`, "
+            f"`shy_overflow={shy_ovf:.2%}`, US/HK目标配比=`{us_budget:.2%}` / `{hk_budget:.2%}`"
+        )
+
     day_label = "周五" if plan.scheduled_monday.weekday() == 4 else "周一"
     ref_label = "周四参考收盘价" if plan.scheduled_monday.weekday() == 4 else "周五参考收盘价"
     lines = [
         f"# {day_label}自动调仓计划书 (`asof={plan.asof_date.isoformat()}`)",
         "",
+        f"- **策略配置 (`strategy_profile`)**: `{strategy_profile}`",
         f"- **计划哈希 (`plan_sha256`)**: `{plan.plan_sha256}`",
         f"- **港股执行交易日**: `{plan.hk_execution_session.isoformat()}` (`09:48 HKT`, 节假日顺延=`{plan.hk_deferred_holiday}`)",
         f"- **美股执行交易日**: `{plan.us_execution_session.isoformat()}` (美东 `09:48 ET` / 开盘 `{plan.us_open_hkt}`, 节假日顺延=`{plan.us_deferred_holiday}`)",
-        "- **四策略组合配比**: `35% us_macro_allweather_v1` + `35% us_sector_quality_mom_v1` + `20% hk_etf_southbound_rot_v1` + `10% hk_southbound_bluechip_v1`",
+        f"- **四策略组合配比**: {weight_line}",
+        *allocator_lines,
         *(
             [f"- **调仓频率 (`{cadence_profile}`)**: " + " · ".join(cadence_parts)]
             if cadence_parts
@@ -219,11 +291,68 @@ def _format_execution_markdown(title: str, rep: ExecutionReport) -> str:
     else:
         lines.append("_本阶段无新增委托订单。_")
 
+    next_sec = 3
+    if rep.fx_report is not None:
+        fx = rep.fx_report
+        lines.extend(
+            [
+                "",
+                f"### {next_sec}. 跨币种自动换汇 (`{fx.pair}`)",
+                "",
+                "| 货币对 | 换汇方向 | 卖出金额 | 预计买入金额 | 汇率 | 订单号 | 状态 |",
+                "| :--- | :--- | ---: | ---: | ---: | :--- | :--- |",
+                (
+                    f"| `{fx.pair}` | `{fx.sell_currency} -> {fx.buy_currency}` | "
+                    f"{fx.sell_amount:,.2f} {fx.sell_currency} | "
+                    f"{fx.estimated_buy_amount:,.2f} {fx.buy_currency} | "
+                    f"{fx.rate:.4f} | `{fx.order_id}` | `{fx.status}` |"
+                ),
+            ]
+        )
+        if fx.settlement_warning:
+            lines.append(f"- **交收提示**: {fx.settlement_warning}")
+        next_sec += 1
+
     if rep.alerts:
-        lines.extend(["", "### 3. 风控与交收告警", ""])
+        lines.extend(["", f"### {next_sec}. 风控与交收告警", ""])
         for al in rep.alerts:
             lines.append(f"- {al}")
 
+    return "\n".join(lines)
+
+
+def _format_fx_rebalance_markdown(title: str, rep: FxRebalanceReport) -> str:
+    lines = [
+        f"## {title}",
+        "",
+        f"- **账户总净值估算**: `${rep.total_equity_usd:,.2f} USD` (汇率 `USD.HKD={rep.usdhkd_rate:.4f}`)",
+        f"- **换汇方向 (`direction`)**: `{rep.direction}`",
+        f"- **目标换汇金额**: `${rep.requested_usd:,.2f} USD`",
+    ]
+    if rep.fx_report is not None:
+        fx = rep.fx_report
+        lines.extend(
+            [
+                "",
+                "| 货币对 | 换汇方向 | 卖出金额 | 预计买入金额 | 汇率 | 订单号 | 状态 |",
+                "| :--- | :--- | ---: | ---: | ---: | :--- | :--- |",
+                (
+                    f"| `{fx.pair}` | `{fx.sell_currency} -> {fx.buy_currency}` | "
+                    f"{fx.sell_amount:,.2f} {fx.sell_currency} | "
+                    f"{fx.estimated_buy_amount:,.2f} {fx.buy_currency} | "
+                    f"{fx.rate:.4f} | `{fx.order_id}` | `{fx.status}` |"
+                ),
+            ]
+        )
+        if fx.settlement_warning:
+            lines.append(f"- **交收提示**: {fx.settlement_warning}")
+    else:
+        lines.append("- _本次无需提交换汇委托（差额在死区阈值内或触发零融资守卫）。_")
+
+    if rep.alerts:
+        lines.extend(["", "### 风控与交收告警", ""])
+        for al in rep.alerts:
+            lines.append(f"- {al}")
     return "\n".join(lines)
 
 
@@ -288,22 +417,35 @@ def _cmd_plan(args: argparse.Namespace) -> int:
                     pw, previous_plan=prev_plan
                 )
 
-    cadences = (
-        SleeveCadences.uniform_1w()
-        if args.cadence == "uniform-1w"
-        else SleeveCadences.hybrid_c()
+    strategy_profile: Literal["hybrid-c", "bob1"] = (
+        "bob1" if args.strategy_profile == "bob1" else "hybrid-c"
     )
+    allocator_mode: Literal["hrp_strategic", "minvar_lw"] = (
+        "minvar_lw" if args.allocator_mode == "minvar_lw" else "hrp_strategic"
+    )
+    if args.cadence == "uniform-1w":
+        cadences = SleeveCadences.uniform_1w()
+    elif args.cadence == "hybrid-c":
+        cadences = SleeveCadences.hybrid_c()
+    elif args.cadence == "bob1" or strategy_profile == "bob1":
+        cadences = SleeveCadences.bob1()
+    else:
+        cadences = SleeveCadences.hybrid_c()
+
     plan = build_weekly_plan(
         asof_date=asof,
         refresh_data=args.refresh_data,
         data_dir=args.data_dir,
         us_cache_dir=us_dir,
         hk_cache_dir=hk_dir,
-        sleeve_weights=SleeveWeights(),
+        sleeve_weights=None if strategy_profile == "bob1" else SleeveWeights(),
         live_state=live_state,
         cadences=cadences,
         rebalance_day=reb_day,
         previous_plan=prev_plan,
+        strategy_profile=strategy_profile,
+        allocator_mode=allocator_mode,
+        state_dir=args.state_dir if strategy_profile == "bob1" else None,
     )
     out_file = args.out_dir / f"plan_{plan.asof_date.strftime('%Y%m%d')}.json"
     save_weekly_plan(plan, out_file)
@@ -497,11 +639,49 @@ def _cmd_execute(args: argparse.Namespace) -> int:
             use_adaptive=args.use_adaptive,
             bootstrap_fx_usd=args.bootstrap_fx_usd,
             allow_fx_convert=args.allow_fx_convert,
+            auto_fx_rebalance=args.auto_fx_rebalance,
             state_dir=args.state_dir,
             config=pol_cfg,
         )
     mode_label = "DRY-RUN 演练模式 (未发送真实委托)" if dry_run else "LIVE 实盘/模拟盘委托模式"
     print(_format_execution_markdown(f"IBKR {mkt} 执行报告 — {mode_label}", rep))
+    if rep.state_path is not None and not dry_run:
+        print(f"\n已持久化幂等状态文件: {rep.state_path}")
+    return 0
+
+
+def _cmd_fx_rebalance(args: argparse.Namespace) -> int:
+    plan_path = args.plan or _find_latest_saved_plan(Path("plans"))
+    if plan_path is None or not plan_path.exists():
+        raise FileNotFoundError(
+            "No plan JSON found; pass --plan plans/plan_YYYYMMDD.json or run `fundconnect-bot plan` first."
+        )
+    plan = load_weekly_plan(plan_path)
+    dry_run = not bool(args.live)
+    mkt_opt: Literal["US", "HK"] | None = (
+        None if args.market == "auto" else ("HK" if args.market == "HK" else "US")
+    )
+
+    ib_cfg = IbkrConnectionConfig(
+        host=args.host,
+        port=args.port,
+        client_id=args.client_id,
+        account=args.account,
+        market_data_type=args.market_data_type,
+    )
+    pol_cfg = ExecutionPolicyConfig()
+
+    with IbAsyncBrokerAdapter(ib_cfg) as broker:
+        rep = execute_fx_rebalance_only(
+            plan,
+            broker,
+            market=mkt_opt,
+            dry_run=dry_run,
+            state_dir=args.state_dir,
+            config=pol_cfg,
+        )
+    mode_label = "DRY-RUN 演练模式 (未发送真实委托)" if dry_run else "LIVE 实盘/模拟盘委托模式"
+    print(_format_fx_rebalance_markdown(f"IBKR 独立跨币种换汇报告 — {mode_label}", rep))
     if rep.state_path is not None and not dry_run:
         print(f"\n已持久化幂等状态文件: {rep.state_path}")
     return 0
@@ -534,10 +714,28 @@ def build_parser() -> argparse.ArgumentParser:
     p_plan.add_argument("--hk-cache-dir", type=Path, default=None)
     p_plan.add_argument("--out-dir", type=Path, default=Path("plans"))
     p_plan.add_argument(
+        "--strategy-profile",
+        choices=["bob1", "hybrid-c"],
+        default="bob1",
+        help="Composite strategy profile (default bob1: HRP-Strategic + v2/v4 sleeves; hybrid-c: legacy v1)",
+    )
+    p_plan.add_argument(
+        "--allocator-mode",
+        choices=["hrp_strategic", "minvar_lw"],
+        default="hrp_strategic",
+        help="BoB #1 monthly causal portfolio allocator mode (default hrp_strategic)",
+    )
+    p_plan.add_argument(
+        "--state-dir",
+        type=Path,
+        default=Path("state"),
+        help="State directory for BoB #1 sleeve history and monthly allocation state",
+    )
+    p_plan.add_argument(
         "--cadence",
-        choices=["hybrid-c", "uniform-1w"],
-        default="hybrid-c",
-        help="Rebalance cadence profile (default hybrid-c: 2W AW + 1W SQM + 1W HK_ETF + 2W HK_BC)",
+        choices=["hybrid-c", "uniform-1w", "bob1"],
+        default=None,
+        help="Optional rebalance cadence override (auto: bob1=1W/Stag2W, hybrid-c=2W/1W/1W/2W)",
     )
     p_plan.add_argument(
         "--rebalance-day",
@@ -607,7 +805,13 @@ def build_parser() -> argparse.ArgumentParser:
     p_exec.add_argument(
         "--allow-fx-convert",
         action="store_true",
-        help="Submit IDEALPRO USD.HKD FX conversion order",
+        help="Submit IDEALPRO/FXCONV USD.HKD FX conversion order",
+    )
+    p_exec.add_argument(
+        "--auto-fx-rebalance",
+        action="store_true",
+        default=False,
+        help="Enable automatic bidirectional USD <-> HKD cross-currency rebalancing toward plan market budgets",
     )
     p_exec.add_argument("--state-dir", type=Path, default=Path("state"))
     p_exec.add_argument("--host", type=str, default=ib_defaults.host)
@@ -622,6 +826,40 @@ def build_parser() -> argparse.ArgumentParser:
         help="IBKR market data type (1=Live, 2=Frozen, 3=Delayed, 4=Delayed-Frozen; default 4)",
     )
     p_exec.set_defaults(func=_cmd_execute)
+
+    # 4. fx-rebalance
+    p_fx = sub.add_parser(
+        "fx-rebalance",
+        help="Run standalone settled-cash bidirectional USD <-> HKD FX rebalance",
+    )
+    p_fx.add_argument(
+        "--plan",
+        type=Path,
+        default=None,
+        help="Path to plan_YYYYMMDD.json (defaults to plans/latest_plan.json)",
+    )
+    p_fx.add_argument(
+        "--market",
+        choices=["auto", "US", "HK"],
+        default="auto",
+        help="Restrict FX direction to US (USD->HKD), HK (HKD->USD), or auto (default)",
+    )
+    fx_mode = p_fx.add_mutually_exclusive_group()
+    fx_mode.add_argument("--dry-run", action="store_true", default=True)
+    fx_mode.add_argument("--live", action="store_true", help="Transmit live FX order to IBKR")
+    p_fx.add_argument("--state-dir", type=Path, default=Path("state"))
+    p_fx.add_argument("--host", type=str, default=ib_defaults.host)
+    p_fx.add_argument("--port", type=int, default=ib_defaults.port)
+    p_fx.add_argument("--client-id", type=int, default=ib_defaults.client_id)
+    p_fx.add_argument("--account", type=str, default=ib_defaults.account)
+    p_fx.add_argument(
+        "--market-data-type",
+        type=int,
+        choices=[1, 2, 3, 4],
+        default=ib_defaults.market_data_type,
+        help="IBKR market data type (1=Live, 2=Frozen, 3=Delayed, 4=Delayed-Frozen; default 4)",
+    )
+    p_fx.set_defaults(func=_cmd_fx_rebalance)
 
     return parser
 

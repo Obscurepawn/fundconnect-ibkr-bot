@@ -911,6 +911,8 @@ def test_cli_plan_simulate_monday_and_holiday_enforcement(
     rc_plan = cli_main(
         [
             "plan",
+            "--strategy-profile",
+            "hybrid-c",
             "--asof",
             "2026-11-13",
             "--from-cache",
@@ -1672,6 +1674,8 @@ def test_cli_plan_rerun_selects_strictly_older_previous_plan(
     rc_prev = cli_main(
         [
             "plan",
+            "--strategy-profile",
+            "hybrid-c",
             "--asof",
             "2026-11-06",
             "--from-cache",
@@ -1739,6 +1743,8 @@ def test_cli_plan_rerun_selects_strictly_older_previous_plan(
 
     args_13 = [
         "plan",
+        "--strategy-profile",
+        "hybrid-c",
         "--asof",
         "2026-11-13",
         "--from-cache",
@@ -1957,6 +1963,8 @@ def test_cli_plan_hybrid_c_auto_picks_previous_plan_and_uniform_1w_flag(
         cli_main(
             [
                 "plan",
+                "--strategy-profile",
+                "hybrid-c",
                 "--from-cache",
                 "--asof",
                 "2026-11-06",
@@ -1980,6 +1988,8 @@ def test_cli_plan_hybrid_c_auto_picks_previous_plan_and_uniform_1w_flag(
         cli_main(
             [
                 "plan",
+                "--strategy-profile",
+                "hybrid-c",
                 "--from-cache",
                 "--asof",
                 "2026-11-13",
@@ -2009,6 +2019,8 @@ def test_cli_plan_hybrid_c_auto_picks_previous_plan_and_uniform_1w_flag(
         cli_main(
             [
                 "plan",
+                "--strategy-profile",
+                "hybrid-c",
                 "--from-cache",
                 "--asof",
                 "2026-11-13",
@@ -2067,6 +2079,8 @@ def test_friday_rebalance_day_thursday_asof_and_thanksgiving_cutoff(
         cli_main(
             [
                 "plan",
+                "--strategy-profile",
+                "hybrid-c",
                 "--from-cache",
                 "--asof",
                 "2026-11-05",
@@ -2094,6 +2108,8 @@ def test_friday_rebalance_day_thursday_asof_and_thanksgiving_cutoff(
         cli_main(
             [
                 "plan",
+                "--strategy-profile",
+                "hybrid-c",
                 "--from-cache",
                 "--asof",
                 "2026-11-12",

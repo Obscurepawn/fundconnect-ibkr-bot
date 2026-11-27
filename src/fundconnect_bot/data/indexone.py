@@ -117,6 +117,8 @@ class UsBarRecord:
     raw_close: float
     adj_close: float
     volume: float
+    raw_high: float = 0.0
+    adj_high: float = 0.0
 
 
 @dataclass(frozen=True)
@@ -336,13 +338,20 @@ def load_us_dataset_from_cache(
         d = date.fromisoformat(str(r["date"])[:10])
         if max_date is not None and d > max_date:
             continue
+        raw_open = float(r["open"])
+        raw_close = float(r["close"])
+        adj_close = float(r["adjClose"])
+        raw_high = float(r.get("high") or raw_close)
+        adj_high = (raw_high * (adj_close / raw_close)) if raw_close > 0.0 else adj_close
         eod_by_sym[str(r["symbol"])].append(
             UsBarRecord(
                 session=d,
-                raw_open=float(r["open"]),
-                raw_close=float(r["close"]),
-                adj_close=float(r["adjClose"]),
+                raw_open=raw_open,
+                raw_close=raw_close,
+                adj_close=adj_close,
                 volume=float(r["volume"] or 0.0),
+                raw_high=raw_high,
+                adj_high=adj_high,
             )
         )
     for bars in eod_by_sym.values():

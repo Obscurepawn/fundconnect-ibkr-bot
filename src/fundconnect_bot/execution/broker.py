@@ -168,6 +168,9 @@ class BrokerAdapter(Protocol):
     def convert_usd_to_hkd(
         self, usd_amount: float, *, limit_rate: float | None = None, dry_run: bool = True
     ) -> FxConversionReport: ...
+    def convert_hkd_to_usd(
+        self, usd_amount: float, *, limit_rate: float | None = None, dry_run: bool = True
+    ) -> FxConversionReport: ...
 
 
 def _safe_pos_float(val: Any, fallback: float = 0.0) -> float:
@@ -679,6 +682,66 @@ class IbAsyncBrokerAdapter:
             settlement_warning=warning,
         )
 
+    def convert_hkd_to_usd(
+        self, usd_amount: float, *, limit_rate: float | None = None, dry_run: bool = True
+    ) -> FxConversionReport:
+        if usd_amount <= 0:
+            raise ValueError("usd_amount must be positive")
+        usd_qty = round(usd_amount)
+        if usd_qty <= 0:
+            raise ValueError("usd_amount must round to at least 1 USD")
+        rate = limit_rate or self.get_usdhkd_rate()
+        est_hkd = usd_qty * rate
+        warning = (
+            "SETTLEMENT TIMING NOTE: IDEALPRO/FXCONV USD.HKD spot FX settles T+2 whereas US "
+            "equities settle T+1 and SEHK equities settle T+2. Buying USD.HKD requires settled "
+            "HKD cash (or matched same-session SEHK T+2 sale proceeds), and acquired USD settles "
+            "T+2 — wait for USD settlement before T+1 US equity buys for zero margin interest."
+        )
+        if dry_run:
+            return FxConversionReport(
+                pair="USD.HKD",
+                sell_currency="HKD",
+                buy_currency="USD",
+                sell_amount=round(est_hkd, 2),
+                estimated_buy_amount=usd_qty,
+                rate=rate,
+                order_id="DRY-FX-HKDUSD",
+                status="DRY_RUN",
+                settlement_warning=warning,
+            )
+        ib_mod, ib = self._require_ib()
+        fx_contract = ib_mod.Forex("USDHKD", exchange="FXCONV")
+        qualified = ib.qualifyContracts(fx_contract)
+        if not any(qualified or ()) and int(getattr(fx_contract, "conId", 0) or 0) == 0:
+            # IB Gateway 10.3x+ USD-base accounts reject FXCONV with Error 200 (conId=0);
+            # fall back to IDEALPRO (get_positions() filters sec_type in ("", "STK")).
+            fx_contract = ib_mod.Forex("USDHKD")
+            ib.qualifyContracts(fx_contract)
+        # Buying USD.HKD sells HKD to acquire USD (physical on FXCONV, or spot on IDEALPRO fallback).
+        fx_order = ib_mod.LimitOrder(
+            action="BUY",
+            totalQuantity=usd_qty,
+            lmtPrice=round(rate + 0.0005, 4),
+            tif="DAY",
+            transmit=True,
+        )
+        if self.config.account:
+            fx_order.account = self.config.account
+        trade = ib.placeOrder(fx_contract, fx_order)
+        ib.sleep(1.0)
+        return FxConversionReport(
+            pair="USD.HKD",
+            sell_currency="HKD",
+            buy_currency="USD",
+            sell_amount=round(est_hkd, 2),
+            estimated_buy_amount=usd_qty,
+            rate=rate,
+            order_id=str(trade.order.orderId),
+            status=str(trade.orderStatus.status or "Submitted"),
+            settlement_warning=warning,
+        )
+
 
 class MockBrokerAdapter:
     """Deterministic in-memory broker simulator for dry-run previews and pytest suites."""
@@ -692,6 +755,7 @@ class MockBrokerAdapter:
         open_orders: Sequence[OpenOrderSnap] | None = None,
         usdhkd_rate: float = 7.80,
         fill_policy: Callable[[OrderSpec, Quote, int], tuple[int, float]] | None = None,
+        fx_settle_immediately: bool | None = None,
     ) -> None:
         self.positions: dict[str, PositionSnap] = dict(positions or {})
         self.cash: dict[CurrencyCode, CashSnap] = {
@@ -703,8 +767,10 @@ class MockBrokerAdapter:
         self.open_orders: list[OpenOrderSnap] = list(open_orders or [])
         self.usdhkd_rate = usdhkd_rate
         self._fill_policy = fill_policy
+        self._fx_settle_immediately = fx_settle_immediately
         self._next_oid = 1001
         self.submitted_orders: list[OrderSpec] = []
+        self.fx_conversions: list[FxConversionReport] = []
         self.reprice_history: list[tuple[str, str, Decimal]] = []
         self._reports: dict[str, FillReport] = {}
         self._specs: dict[str, OrderSpec] = {}
@@ -917,9 +983,21 @@ class MockBrokerAdapter:
             self._reports[order_id] = replace(self._reports[order_id], status="CANCELLED")
         self.open_orders = [o for o in self.open_orders if o.order_id != order_id]
 
+    def settle_all_cash(self) -> None:
+        """Advance simulated T+1/T+2 clearing so all trade-dated cash becomes settled."""
+        for ccy, snap in list(self.cash.items()):
+            self.cash[ccy] = CashSnap(
+                currency=ccy,
+                total_cash=snap.total_cash,
+                settled_cash=snap.total_cash,
+                available_funds=snap.available_funds,
+            )
+
     def convert_usd_to_hkd(
         self, usd_amount: float, *, limit_rate: float | None = None, dry_run: bool = True
     ) -> FxConversionReport:
+        if usd_amount <= 0:
+            raise ValueError("usd_amount must be positive")
         rate = limit_rate or self.usdhkd_rate
         hkd_amt = usd_amount * rate
         warning = (
@@ -928,8 +1006,13 @@ class MockBrokerAdapter:
             "zero margin interest."
         )
         if not dry_run:
+            oid = f"MOCK-FX-{self._next_oid}"
+            self._next_oid += 1
             u = self.cash["USD"]
             h = self.cash["HKD"]
+            settle_now = (
+                True if self._fx_settle_immediately is None else self._fx_settle_immediately
+            )
             self.cash["USD"] = CashSnap(
                 "USD",
                 u.total_cash - usd_amount,
@@ -939,17 +1022,72 @@ class MockBrokerAdapter:
             self.cash["HKD"] = CashSnap(
                 "HKD",
                 h.total_cash + hkd_amt,
-                h.settled_cash + hkd_amt,
+                h.settled_cash + (hkd_amt if settle_now else 0.0),
                 h.available_funds + hkd_amt,
             )
-        return FxConversionReport(
+        else:
+            oid = "DRY-FX"
+        rep = FxConversionReport(
             pair="USD.HKD",
             sell_currency="USD",
             buy_currency="HKD",
             sell_amount=round(usd_amount, 2),
             estimated_buy_amount=round(hkd_amt, 2),
             rate=rate,
-            order_id="DRY-FX" if dry_run else f"MOCK-FX-{self._next_oid}",
+            order_id=oid,
             status="DRY_RUN" if dry_run else "FILLED",
             settlement_warning=warning,
         )
+        if not dry_run:
+            self.fx_conversions.append(rep)
+        return rep
+
+    def convert_hkd_to_usd(
+        self, usd_amount: float, *, limit_rate: float | None = None, dry_run: bool = True
+    ) -> FxConversionReport:
+        if usd_amount <= 0:
+            raise ValueError("usd_amount must be positive")
+        rate = limit_rate or self.usdhkd_rate
+        hkd_needed = round(usd_amount * rate, 2)
+        warning = (
+            "SETTLEMENT TIMING NOTE: IDEALPRO/FXCONV USD.HKD spot FX settles T+2 whereas US "
+            "equities settle T+1 and SEHK equities settle T+2. Buying USD.HKD requires settled "
+            "HKD cash, and acquired USD settles T+2 — wait for USD settlement before T+1 US "
+            "equity buys to guarantee zero margin interest."
+        )
+        if not dry_run:
+            oid = f"MOCK-FX-{self._next_oid}"
+            self._next_oid += 1
+            u = self.cash["USD"]
+            h = self.cash["HKD"]
+            settle_now = (
+                False if self._fx_settle_immediately is None else self._fx_settle_immediately
+            )
+            self.cash["HKD"] = CashSnap(
+                "HKD",
+                h.total_cash - hkd_needed,
+                max(0.0, h.settled_cash - hkd_needed),
+                h.available_funds - hkd_needed,
+            )
+            self.cash["USD"] = CashSnap(
+                "USD",
+                u.total_cash + usd_amount,
+                u.settled_cash + (usd_amount if settle_now else 0.0),
+                u.available_funds + usd_amount,
+            )
+        else:
+            oid = "DRY-FX-HKDUSD"
+        rep = FxConversionReport(
+            pair="USD.HKD",
+            sell_currency="HKD",
+            buy_currency="USD",
+            sell_amount=hkd_needed,
+            estimated_buy_amount=round(usd_amount, 2),
+            rate=rate,
+            order_id=oid,
+            status="DRY_RUN" if dry_run else "FILLED",
+            settlement_warning=warning,
+        )
+        if not dry_run:
+            self.fx_conversions.append(rep)
+        return rep

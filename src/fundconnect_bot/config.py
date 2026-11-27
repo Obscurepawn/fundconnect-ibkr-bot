@@ -191,18 +191,25 @@ class SleeveWeights:
     us_sqm: Decimal = Decimal("0.35")
     hk_etf: Decimal = Decimal("0.20")
     hk_bluechip: Decimal = Decimal("0.10")
+    shy_overflow: Decimal = Decimal("0.00")
 
     def __post_init__(self) -> None:
-        vals = (self.us_macro, self.us_sqm, self.hk_etf, self.hk_bluechip)
+        vals = (
+            self.us_macro,
+            self.us_sqm,
+            self.hk_etf,
+            self.hk_bluechip,
+            self.shy_overflow,
+        )
         if any(v < 0 for v in vals):
             raise ValueError("Sleeve weights must be non-negative")
         total = sum(vals, Decimal(0))
-        if total != Decimal("1.00"):
-            raise ValueError(f"Sleeve weights must sum to 1.00, got {total}")
+        if abs(total - Decimal("1.00")) > Decimal("0.0005"):
+            raise ValueError(f"Sleeve weights must sum to 1.00 (±0.0005), got {total}")
 
     @property
     def us_total(self) -> Decimal:
-        return self.us_macro + self.us_sqm
+        return self.us_macro + self.us_sqm + self.shy_overflow
 
     @property
     def hk_total(self) -> Decimal:
@@ -250,6 +257,12 @@ class ExecutionPolicyConfig:
     hk_etf_fee_buffer_bps: float = 12.0    # Stamp-duty exempt ETF buffer
     require_settled_hkd: bool = True
     default_usdhkd_rate: float = 7.80
+
+    # Bidirectional USD <-> HKD automated FX rebalancing & settlement safety
+    min_fx_rebalance_usd: float = 25_000.0  # IDEALPRO standard sizing deadband to avoid micro-churn
+    fx_limit_slippage_hkd: float = 0.0005   # Protective USD.HKD limit offset (+/- 0.0005 HKD)
+    require_settled_usd_for_fx: bool = True  # Strictly settled USD for zero 1-day margin interest
+    hk_fx_fee_buffer_bps: float = 5.0       # FX commission + limit-rate buffer for HKD -> USD guard
 
 
 @dataclass(frozen=True)
@@ -317,4 +330,14 @@ class SleeveCadences:
             us_sqm_weeks=1,
             hk_etf_weeks=1,
             hk_bluechip_weeks=2,
+        )
+
+    @classmethod
+    def bob1(cls) -> SleeveCadences:
+        """BoB #1 cadence: 1W across all 4 sleeves (US_AW v4 runs Staggered 2W internally weekly)."""
+        return cls(
+            us_macro_weeks=1,
+            us_sqm_weeks=1,
+            hk_etf_weeks=1,
+            hk_bluechip_weeks=1,
         )

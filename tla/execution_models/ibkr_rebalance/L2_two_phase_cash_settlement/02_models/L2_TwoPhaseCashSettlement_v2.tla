@@ -2,53 +2,53 @@
 EXTENDS Integers, FiniteSets, TLC
 
 \* ============================ var <-> code map ============================
-\* CONSTANTS (read from src/fundconnect_bot/config.py:213-253 & src/fundconnect_bot/cli.py:579-624)
-\*   Scenarios          - one-way USD->HKD cash/settlement scenarios (src/fundconnect_bot/cli.py:579-624, LESSONS.md R6)
-\*   RequireSettledHkd  - config.require_settled_hkd (TRUE)      (src/fundconnect_bot/config.py:251)
-\*   LotUnitCost        - per-lot worst-case buy outlay + fee    (src/fundconnect_bot/execution/policy.py:960-981)
+\* CONSTANTS (read from src/fundconnect_bot/config.py:220-266 & src/fundconnect_bot/cli.py:777-828)
+\*   Scenarios          - one-way USD->HKD cash/settlement scenarios (src/fundconnect_bot/cli.py:777-828, LESSONS.md R6)
+\*   RequireSettledHkd  - config.require_settled_hkd (TRUE)      (src/fundconnect_bot/config.py:258)
+\*   LotUnitCost        - per-lot worst-case buy outlay + fee    (src/fundconnect_bot/execution/policy.py:1130-1151)
 \*
 \* VARIABLES
-\*   scenario           - active scenario identifier             (src/fundconnect_bot/execution/policy.py:1120)
+\*   scenario           - active scenario identifier             (src/fundconnect_bot/execution/policy.py:1296)
 \*                        DENOTES: immutable initial portfolio/settlement setup
-\*   market             - market parameter ("US" or "HK")        (src/fundconnect_bot/execution/policy.py:1124)
+\*   market             - market parameter ("US" or "HK")        (src/fundconnect_bot/execution/policy.py:1300)
 \*                        DENOTES: target sleeve currency/settlement regime
-\*   step               - control cursor in execute_market_rebalance (src/fundconnect_bot/execution/policy.py:1152-1394)
+\*   step               - control cursor in execute_market_rebalance (src/fundconnect_bot/execution/policy.py:1329-1792)
 \*                        DENOTES: {"PHASE_A","POST_SELL_CASH","FX_STEP","COMPUTE_CAP","PHASE_B","SETTLEMENT"}
-\*   day                - clearing calendar day in 0..3          (src/fundconnect_bot/execution/broker.py:632-637)
+\*   day                - clearing calendar day in 0..3          (src/fundconnect_bot/execution/broker.py:635-640)
 \*                        DENOTES: T+0 execution session followed by T+1, T+2, T+3 settlement days
-\*   settled_cash       - IBKR SettledCash / SettledCashByDate  (src/fundconnect_bot/execution/broker.py:312-329, 345-348, 358-359)
+\*   settled_cash       - IBKR SettledCash / SettledCashByDate  (src/fundconnect_bot/execution/broker.py:315-332, 348-351, 361-362)
 \*                        DENOTES: cleared cash balance (negative => overnight margin loan accruing interest)
-\*   pending_settle     - unsettled clearing pipeline [ccy][d]   (src/fundconnect_bot/execution/broker.py:337-344)
+\*   pending_settle     - unsettled clearing pipeline [ccy][d]   (src/fundconnect_bot/execution/broker.py:340-347)
 \*                        DENOTES: net cash delta settling on day d \in {1, 2}
-\*   margin_bonus_usd   - Margin AvailableFunds collateral in USD(src/fundconnect_bot/execution/broker.py:349-350, 362-363)
+\*   margin_bonus_usd   - Margin AvailableFunds collateral in USD(src/fundconnect_bot/execution/broker.py:352-353, 365-366)
 \*                        DENOTES: excess margin purchasing power above USD CashBalance
-\*   pre_cash_snap      - `cash` snapshot at entry               (src/fundconnect_bot/execution/policy.py:1152, 1258, 1329)
+\*   pre_cash_snap      - `cash` snapshot at entry               (src/fundconnect_bot/execution/policy.py:1329, 1388, 1479, 1720)
 \*                        DENOTES: pre-Phase-A CashSnap for active market currency
-\*   after_sells_snap   - `after_sells_c` snapshot               (src/fundconnect_bot/execution/policy.py:1211)
+\*   after_sells_snap   - `after_sells_c` snapshot               (src/fundconnect_bot/execution/policy.py:1389)
 \*                        DENOTES: post-Phase-A CashSnap before FX conversion
-\*   phase_a_req        - planned Phase A sell proceeds          (src/fundconnect_bot/execution/policy.py:1186)
+\*   phase_a_req        - planned Phase A sell proceeds          (src/fundconnect_bot/execution/policy.py:1363)
 \*                        DENOTES: fee-adjusted net proceeds if Phase A sells fill
-\*   realized_sell_net  - _realized_sell_net_proceeds            (src/fundconnect_bot/execution/policy.py:984-1005, 1259, 1330)
+\*   realized_sell_net  - _realized_sell_net_proceeds            (src/fundconnect_bot/execution/policy.py:1154-1175, 1390)
 \*                        DENOTES: realized same-session Phase A sell net proceeds
-\*   phase_b_req        - uncapped total_required for Phase B    (src/fundconnect_bot/execution/policy.py:1040)
+\*   phase_b_req        - uncapped total_required for Phase B    (src/fundconnect_bot/execution/policy.py:1216)
 \*                        DENOTES: sum of OrderSpec quantity * _unit_cost_with_fee
-\*   bootstrap_fx_req   - bootstrap_fx_usd CLI parameter         (src/fundconnect_bot/execution/policy.py:1127, 1217)
+\*   bootstrap_fx_req   - bootstrap_fx_usd CLI parameter         (src/fundconnect_bot/execution/policy.py:1303, 1399, 1409)
 \*                        DENOTES: USD amount requested for HK sleeve FX conversion
-\*   allow_fx_convert   - allow_fx_convert CLI parameter         (src/fundconnect_bot/execution/policy.py:1128, 1257)
+\*   allow_fx_convert   - allow_fx_convert CLI parameter         (src/fundconnect_bot/execution/policy.py:1304, 1478)
 \*                        DENOTES: whether live USD.HKD order is requested
-\*   fx_submitted       - whether convert_usd_to_hkd placed order(src/fundconnect_bot/execution/policy.py:1275)
+\*   fx_submitted       - whether convert_usd_to_hkd placed order(src/fundconnect_bot/execution/policy.py:1498)
 \*                        DENOTES: TRUE iff live Forex("USDHKD", exchange="FXCONV") order transmitted
-\*   fx_executed        - fx_executed_this_run flag              (src/fundconnect_bot/execution/policy.py:1215, 1280, 1337)
+\*   fx_executed        - fx_executed_this_run flag              (src/fundconnect_bot/execution/policy.py:1396, 1510, 1726)
 \*                        DENOTES: TRUE iff live FX order was accepted (not INACTIVE/CANCELLED)
-\*   fx_exchange        - fx_contract.exchange used on FX order  (src/fundconnect_bot/execution/broker.py:651-657)
+\*   fx_exchange        - fx_contract.exchange used on FX order  (src/fundconnect_bot/execution/broker.py:654-660)
 \*                        DENOTES: "NONE" | "IDEALPRO" | "FXCONV"
-\*   virtual_fx_open    - TWS FX Portfolio virtual position flag (src/fundconnect_bot/execution/broker.py:651-658)
+\*   virtual_fx_open    - TWS FX Portfolio virtual position flag (src/fundconnect_bot/execution/broker.py:654-661)
 \*                        DENOTES: TRUE iff USD.HKD trade routed to IDEALPRO instead of FXCONV
-\*   reserve_usd        - unspent USD reserved from Phase B      (src/fundconnect_bot/execution/policy.py:1216, 1268, 1278, 1303)
+\*   reserve_usd        - unspent USD reserved from Phase B      (src/fundconnect_bot/execution/policy.py:1398, 1491, 1508, 1534)
 \*                        DENOTES: reserve_amount passed to compute_spendable_cash
-\*   spendable_cash     - spendable returned before Phase B cap  (src/fundconnect_bot/execution/policy.py:1352)
+\*   spendable_cash     - spendable returned before Phase B cap  (src/fundconnect_bot/execution/policy.py:1745)
 \*                        DENOTES: non-borrowed cash cap passed to apply_cash_cap_to_buys
-\*   capped_buy_outlay  - total outlay of capped_buys            (src/fundconnect_bot/execution/policy.py:1354-1358)
+\*   capped_buy_outlay  - total outlay of capped_buys            (src/fundconnect_bot/execution/policy.py:1752-1756)
 \*                        DENOTES: actual Phase B buy outlay after apply_cash_cap_to_buys
 \* =========================================================================
 
@@ -102,21 +102,21 @@ UnsettledAfter(p_map, c, cur_day) ==
     (IF 1 > cur_day THEN p_map[c][1] ELSE 0)
     + (IF 2 > cur_day THEN p_map[c][2] ELSE 0)
 
-\* Exact transcription of IbAsyncBrokerAdapter.get_cash (src/fundconnect_bot/execution/broker.py:287-370)
+\* Exact transcription of IbAsyncBrokerAdapter.get_cash (src/fundconnect_bot/execution/broker.py:290-373)
 BrokerCashSnap(s_cash, p_map, m_bonus, cur_day, c) ==
     LET total   == s_cash[c] + UnsettledAfter(p_map, c, cur_day)
         settled == s_cash[c]
         avail   == IF c = "USD" THEN total + m_bonus ELSE total
     IN [total |-> total, settled |-> settled, avail |-> avail]
 
-\* Exact transcription of compute_spendable_cash (src/fundconnect_bot/execution/policy.py:1008-1019)
+\* Exact transcription of compute_spendable_cash (src/fundconnect_bot/execution/policy.py:1178-1195)
 ComputeSpendable(c, snap, res_amt) ==
     LET base == IF c = "HKD" /\ RequireSettledHkd
                 THEN Min3(snap.total, snap.settled, snap.avail)
                 ELSE Min2(snap.total, snap.avail)
     IN Max2(0, base - Max2(0, res_amt))
 
-\* Exact transcription of apply_cash_cap_to_buys (src/fundconnect_bot/execution/policy.py:1022-1071)
+\* Exact transcription of apply_cash_cap_to_buys (src/fundconnect_bot/execution/policy.py:1198-1247)
 CapBuysOutlay(req_outlay, spendable) ==
     IF req_outlay <= 0 \/ spendable <= 0 THEN 0
     ELSE IF req_outlay <= spendable THEN req_outlay
@@ -124,7 +124,7 @@ CapBuysOutlay(req_outlay, spendable) ==
 
 ZeroSnap == [total |-> 0, settled |-> 0, avail |-> 0]
 
-\* Non-borrowed USD check before FX conversion (src/fundconnect_bot/execution/policy.py:1258-1267)
+\* Non-borrowed USD check before FX conversion (src/fundconnect_bot/execution/policy.py:1479-1489)
 NonBorrowedUsd(pre_snap, after_snap, real_sell) ==
     LET pre_fx_total == Max2(after_snap.total, pre_snap.total + real_sell)
         pre_fx_avail == Max2(after_snap.avail, pre_snap.avail + real_sell)
@@ -209,11 +209,11 @@ Init ==
     /\ spendable_cash    = 0
     /\ capped_buy_outlay = 0
 
-\* ---- Step 1: Phase A sells (src/fundconnect_bot/execution/policy.py:1186-1207) ----
+\* ---- Step 1: Phase A sells (src/fundconnect_bot/execution/policy.py:1363-1384) ----
 
 ExecPhaseASellFilled ==
     \* Phase A sells fill in-session and schedule proceeds on EquitySettleDay(market)
-    \* (src/fundconnect_bot/execution/policy.py:1186-1196, 984-1005)
+    \* (src/fundconnect_bot/execution/policy.py:1363-1373, 1154-1175)
     /\ step = "PHASE_A"
     /\ phase_a_req > 0
     /\ LET ccy == MarketCcy(market)
@@ -225,13 +225,13 @@ ExecPhaseASellFilled ==
 
 ExecPhaseASellUnfilled ==
     \* Either no Phase A sells exist, or Phase A limit order stays WORKING after walk steps
-    \* (src/fundconnect_bot/execution/policy.py:1090-1117, 1186-1207)
+    \* (src/fundconnect_bot/execution/policy.py:1266-1293, 1363-1384)
     /\ step = "PHASE_A"
     /\ realized_sell_net' = 0
     /\ step'              = "POST_SELL_CASH"
     /\ UNCHANGED <<scenario, market, day, settled_cash, pending_settle, margin_bonus_usd, pre_cash_snap, after_sells_snap, phase_a_req, phase_b_req, bootstrap_fx_req, allow_fx_convert, fx_submitted, fx_executed, fx_exchange, virtual_fx_open, reserve_usd, spendable_cash, capped_buy_outlay>>
 
-\* ---- Step 2: Refresh cash after Phase A sells (src/fundconnect_bot/execution/policy.py:1210-1211) ----
+\* ---- Step 2: Refresh cash after Phase A sells (src/fundconnect_bot/execution/policy.py:1387-1390) ----
 
 RefreshCashAfterSells ==
     /\ step = "POST_SELL_CASH"
@@ -240,11 +240,11 @@ RefreshCashAfterSells ==
        /\ step'             = "FX_STEP"
        /\ UNCHANGED <<scenario, market, day, settled_cash, pending_settle, margin_bonus_usd, pre_cash_snap, phase_a_req, realized_sell_net, phase_b_req, bootstrap_fx_req, allow_fx_convert, fx_submitted, fx_executed, fx_exchange, virtual_fx_open, reserve_usd, spendable_cash, capped_buy_outlay>>
 
-\* ---- Step 3: Optional bootstrap USD.HKD FX conversion (src/fundconnect_bot/execution/policy.py:1214-1307) ----
+\* ---- Step 3: Optional bootstrap USD.HKD FX conversion (src/fundconnect_bot/execution/policy.py:1395-1538) ----
 
 ExecBootstrapFx ==
-    \* Fix L2-A & L2-B2: requires non_borrowed_usd >= bootstrap_fx_usd (src/fundconnect_bot/execution/policy.py:1258-1274) and routes
-    \* Forex("USDHKD", exchange="FXCONV") so virtual_fx_open = FALSE (src/fundconnect_bot/execution/broker.py:651-680, src/fundconnect_bot/execution/policy.py:1275-1301).
+    \* Fix L2-A & L2-B2: requires non_borrowed_usd >= bootstrap_fx_usd (src/fundconnect_bot/execution/policy.py:1479-1497) and routes
+    \* Forex("USDHKD", exchange="FXCONV") so virtual_fx_open = FALSE (src/fundconnect_bot/execution/broker.py:654-683, src/fundconnect_bot/execution/policy.py:1498-1532).
     /\ step = "FX_STEP"
     /\ market = "US"
     /\ bootstrap_fx_req > 0
@@ -262,7 +262,7 @@ ExecBootstrapFx ==
     /\ UNCHANGED <<scenario, market, day, settled_cash, margin_bonus_usd, pre_cash_snap, after_sells_snap, phase_a_req, realized_sell_net, phase_b_req, bootstrap_fx_req, allow_fx_convert, spendable_cash, capped_buy_outlay>>
 
 ExecBootstrapFxRejected ==
-    \* If FX order returns a non-live/non-fill status (e.g., ValidationError/INACTIVE/CANCELLED/APICANCELLED), src/fundconnect_bot/execution/policy.py:1277-1278 keeps
+    \* If FX order returns a non-live/non-fill status (e.g., ValidationError/INACTIVE/CANCELLED/APICANCELLED), src/fundconnect_bot/execution/policy.py:1507-1508 keeps
     \* fx_executed_this_run = False and reserves bootstrap_fx_usd unspent from Phase B buys.
     /\ step = "FX_STEP"
     /\ market = "US"
@@ -279,7 +279,7 @@ ExecBootstrapFxRejected ==
 
 GuardBootstrapFxZeroMargin ==
     \* Fix L2-B2: when Phase A SGOV.US stays WORKING so non_borrowed_usd < bootstrap_fx_usd despite
-    \* Margin AvailableFunds > 0, src/fundconnect_bot/execution/policy.py:1267-1273 emits [ZERO_MARGIN_FX_GUARD], skips FX, and sets reserve_usd.
+    \* Margin AvailableFunds > 0, src/fundconnect_bot/execution/policy.py:1490-1496 emits [ZERO_MARGIN_FX_GUARD], skips FX, and sets reserve_usd.
     /\ step = "FX_STEP"
     /\ market = "US"
     /\ bootstrap_fx_req > 0
@@ -292,14 +292,14 @@ GuardBootstrapFxZeroMargin ==
 SkipOrReserveFx ==
     \* No live FX requested (`market = "HK"`, `bootstrap_fx_usd == 0`, or `~allow_fx_convert`):
     \* reserves bootstrap_fx_usd when `market == "US" /\ bootstrap_fx_usd > 0 /\ ~allow_fx_convert`
-    \* (src/fundconnect_bot/execution/policy.py:1217, 1302-1307).
+    \* (src/fundconnect_bot/execution/policy.py:1399, 1533-1538).
     /\ step = "FX_STEP"
     /\ ~(market = "US" /\ bootstrap_fx_req > 0 /\ allow_fx_convert = TRUE)
     /\ reserve_usd' = IF market = "US" /\ bootstrap_fx_req > 0 /\ ~allow_fx_convert THEN bootstrap_fx_req ELSE 0
     /\ step'        = "COMPUTE_CAP"
     /\ UNCHANGED <<scenario, market, day, settled_cash, pending_settle, margin_bonus_usd, pre_cash_snap, after_sells_snap, phase_a_req, realized_sell_net, phase_b_req, bootstrap_fx_req, allow_fx_convert, fx_submitted, fx_executed, fx_exchange, virtual_fx_open, spendable_cash, capped_buy_outlay>>
 
-\* ---- Step 4: Construct eff_cash, compute_spendable_cash & apply_cash_cap_to_buys (src/fundconnect_bot/execution/policy.py:1327-1359) ----
+\* ---- Step 4: Construct eff_cash, compute_spendable_cash & apply_cash_cap_to_buys (src/fundconnect_bot/execution/policy.py:1720-1756) ----
 
 ComputeSpendableAndCapBuys ==
     /\ step = "COMPUTE_CAP"
@@ -325,7 +325,7 @@ ComputeSpendableAndCapBuys ==
           /\ step'              = "PHASE_B"
           /\ UNCHANGED <<scenario, market, day, settled_cash, pending_settle, margin_bonus_usd, pre_cash_snap, after_sells_snap, phase_a_req, realized_sell_net, phase_b_req, bootstrap_fx_req, allow_fx_convert, fx_submitted, fx_executed, fx_exchange, virtual_fx_open, reserve_usd>>
 
-\* ---- Step 5: Execute capped Phase B buys (src/fundconnect_bot/execution/policy.py:1362-1383) ----
+\* ---- Step 5: Execute capped Phase B buys (src/fundconnect_bot/execution/policy.py:1759-1781) ----
 
 ExecPhaseBBuys ==
     /\ step = "PHASE_B"
@@ -340,7 +340,7 @@ ExecPhaseBBuys ==
 \* ---- Step 6: Multi-day clearing house progression T+0 -> T+1 -> T+2 -> T+3 ----
 
 AdvanceSettlementDay ==
-    \* Credits/debits clearing obligations maturing on day + 1 into SettledCash (src/fundconnect_bot/execution/broker.py:632-637)
+    \* Credits/debits clearing obligations maturing on day + 1 into SettledCash (src/fundconnect_bot/execution/broker.py:635-640)
     /\ step = "SETTLEMENT"
     /\ day < 3
     /\ LET nxt == day + 1 IN

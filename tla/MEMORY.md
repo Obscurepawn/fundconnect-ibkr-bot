@@ -2,37 +2,52 @@
 
 Running verification index for `/home/obscure/fundconnect-ibkr-bot` (`$WORKSPACE = tla/`).
 
-## execution_models / ibkr_rebalance / L0_gap_sizing_and_hkex — PASS (2026-11-16)
+## execution_models / ibkr_rebalance / L0_gap_sizing_and_hkex — PASS (2026-11-27 sync)
 - Mode: transcription
 - Spec: `execution_models/ibkr_rebalance/L0_gap_sizing_and_hkex/02_models/L0_GapSizingAndHkex_v2.tla` (v1 frozen at `L0_GapSizingAndHkex.tla`)
-- Properties checked: `TypeOK`, `BudgetConservation`, `NoNegativeOrNaNQty`, `HkexTickAndBoardLotValid`, `SellBeforeBuyDeterministicOrder` (14,047 distinct states in `_v2.cfg`; 112,383 distinct states in `_v2_scale.cfg`; 14/14 actions covered)
+- Properties checked: `TypeOK`, `BudgetConservation`, `NoNegativeOrNaNQty`, `HkexTickAndBoardLotValid`, `SellBeforeBuyDeterministicOrder` (14,047 distinct / 16,991 generated in `_v2.cfg`, depth 12, 3s; 112,383 distinct / 130,959 generated in `_v2_scale.cfg`, depth 12, 7s; 14/14 actions covered)
 - Finding: none
 - Exports: `HkexTickAndBoardLotValid`, `SellBeforeBuyDeterministicOrder`, `BudgetConservation`
-- Last synced: 2026-11-16 (`anchors.lock` — re-anchored to `config.py:122-253` & `policy.py:194-1394`)
+- Last synced: 2026-11-27 (`anchors.lock` — pure line-number shift re-anchoring after BoB #1 & bidirectional FX edits)
 
-## execution_models / ibkr_rebalance / L1_tws_walk_limit_and_races — retired (2026-11-16)
+## execution_models / ibkr_rebalance / L1_tws_walk_limit_and_races — retired (2026-11-27 sync)
 - Mode: fault-injection
 - Spec: `execution_models/ibkr_rebalance/L1_tws_walk_limit_and_races/02_models/L1_TwsWalkLimitAndRaces_v2.tla` (pre-fix evidence frozen at `L1_TwsWalkLimitAndRaces.tla`)
-- Properties checked: `TypeOK`, `LimitNeverExceedsSlippageCeiling`, `NoDuplicateOrderOnModify`, `NoModifyOnTerminalOrder`, `FillAccountingExact`, `CoarseTickWalkReachesNextTick` across both live (`8/6/25 bps`) and free 15m delayed (`25/15/60 bps`) protective walk bands (`delayed_quote \in BOOLEAN`; ALL PASS: 1,326 distinct states in `_v2.cfg`, 1,422 distinct states in `_v2_scale.cfg`; 20/20 actions covered across all 7 cfgs)
+- Properties checked: `TypeOK`, `LimitNeverExceedsSlippageCeiling`, `NoDuplicateOrderOnModify`, `NoModifyOnTerminalOrder`, `FillAccountingExact`, `CoarseTickWalkReachesNextTick` across live (`8/6/25 bps`) and free 15m delayed (`25/15/60 bps`) protective walk bands (ALL PASS: 1,326 distinct / 2,464 generated in `_v2.cfg`, depth 19, 1s; 1,422 distinct / 2,658 generated in `_v2_scale.cfg`, depth 21, 1s; 20/20 actions covered)
 - Finding: retired(fixed, validated by L1_TwsWalkLimitAndRaces_v2)
-- Fix: `broker.py:533-539` (`DoneStates` / `filled_now >= spec.quantity` pre-modify short-circuit for L1-A), `policy.py:1099-1102` (post-`get_quotes` `poll_order(wait_sec=0.0)` terminal break for L1-B), `broker.py:541-575` (`prev_lmt` snapshot + `Error 104` `errorEvent`/`trade.log` rollback for L1-C), `policy.py:1104-1111` (later-step coarse-tick walk lookahead `continue` for M1), and `policy.py:221-230, 267-287` (non-clamping delayed `25/15/60 bps` protective limits)
 - Exports: `FillReport` exactness (`{"FILLED", "PARTIAL", "WORKING", "CANCELLED"}`) and crash-free walk-limit termination across live & delayed quotes
-- Last synced: 2026-11-16 (`anchors.lock`)
+- Last synced: 2026-11-27 (`anchors.lock`)
 
-## execution_models / ibkr_rebalance / L2_two_phase_cash_settlement — retired (2026-11-16)
+## execution_models / ibkr_rebalance / L2_two_phase_cash_settlement — retired (2026-11-27 sync)
 - Mode: transcription
 - Spec: `execution_models/ibkr_rebalance/L2_two_phase_cash_settlement/02_models/L2_TwoPhaseCashSettlement_v2.tla` (pre-fix evidence frozen at `L2_TwoPhaseCashSettlement.tla`)
-- Properties checked: `TypeOK`, `BuyBudgetWithinCap`, `NoUnintendedVirtualFxPosition`, `ZeroMarginLoanSettledCash` (ALL PASS across one-way `USD -> HKD` domain per R6: 49 distinct states in `_v2.cfg`, 81 distinct states in `_v2_scale.cfg`; 12/12 actions covered)
-- Finding: retired(fixed, validated by L2_TwoPhaseCashSettlement_v2; L2-B1 retired: refuted per LESSONS.md R6)
-- Fix: `broker.py:622` (`Forex("USDHKD", exchange="FXCONV")` physical cash conversion for L2-A), `policy.py:1258-1279, 1337-1345` (`non_borrowed_usd = min(pre_fx_total, pre_fx_avail)` `[ZERO_MARGIN_FX_GUARD]` + rejected-FX `reserve_usd` handling for L2-B2; `policy.py:1008-1019` preserved per R6), and `policy.py:960-981` (`delayed_max_slippage_bps = 60.0` cash-cap outlay reservation for delayed quotes)
+- Properties checked: `TypeOK`, `BuyBudgetWithinCap`, `NoUnintendedVirtualFxPosition`, `ZeroMarginLoanSettledCash` across one-way `USD -> HKD` bootstrap FX domain (ALL PASS: 49 distinct / 55 generated in `_v2.cfg`, depth 9, 1s; 81 distinct / 91 generated in `_v2_scale.cfg`, depth 9, 0s; 12/12 actions covered)
+- Finding: retired(fixed, validated by L2_TwoPhaseCashSettlement_v2; L2-B1 refuted per R6 for one-way path, closed in L4 for bidirectional auto-FX)
 - Exports: non-borrowed `spendable` cash cap & `FXCONV` physical settlement guarantees
-- Last synced: 2026-11-16 (`anchors.lock`)
+- Last synced: 2026-11-27 (`anchors.lock`)
 
-## execution_models / ibkr_rebalance / L3_crash_retry_idempotency — retired (2026-11-16)
+## execution_models / ibkr_rebalance / L3_crash_retry_idempotency — retired (2026-11-27 sync)
 - Mode: fault-injection
 - Spec: `execution_models/ibkr_rebalance/L3_crash_retry_idempotency/02_models/L3_CrashRetryIdempotency_v2.tla` (pre-fix evidence frozen at `L3_CrashRetryIdempotency.tla`)
-- Properties checked: `TypeOK`, `NoDoubleOrderAcrossClientIds`, `NoStrandedUnfilledTargetOnRetry`, `NoScaledBuyPermanentUnderfill`, `NoDuplicateFxConversionOnRetry` (ALL PASS: 2,452 distinct states in `_v2.cfg`, 3,678 distinct states in `_v2_scale.cfg`; 18/18 actions covered across all 8 cfgs)
+- Properties checked: `TypeOK`, `NoDoubleOrderAcrossClientIds`, `NoStrandedUnfilledTargetOnRetry`, `NoScaledBuyPermanentUnderfill`, `NoDuplicateFxConversionOnRetry` (ALL PASS: 2,452 distinct / 3,012 generated in `_v2.cfg`, depth 17, 1s; 3,678 distinct / 4,518 generated in `_v2_scale.cfg`, depth 17, 1s; 18/18 actions covered)
 - Finding: retired(fixed, validated by L3_CrashRetryIdempotency_v2)
-- Fix: `broker.py:345-364, 375-378` (`ib.reqAllOpenOrders()`, `DoneStates` filter, `CASH` `USD.HKD` open-order normalization for L3-A & L3-D), `policy.py:1194-1207, 1370-1383` (persist `fr.status == "FILLED"` only in `completed_intents` for L3-B), `policy.py:1059-1068, 1357-1358` (`f"{o.intent_id}:cap:{o.quantity}:{scaled_qty}"` capped buy intent IDs for L3-C), and `policy.py:1218-1301` (`fx_done_in_state` + `fx_open_working` check and immediate pre-Phase-B `save_execution_state` checkpoint for L3-D)
-- Exports: terminal level of `ibkr_rebalance`
-- Last synced: 2026-11-16 (`anchors.lock`)
+- Exports: cross-`clientId` `reqAllOpenOrders()`, `FILLED`-only persistence, `:cap:` intent IDs, pre-Phase-B FX checkpoint
+- Last synced: 2026-11-27 (`anchors.lock`)
+
+## execution_models / ibkr_rebalance / L4_bidirectional_fx_and_settlement — retired (2026-11-27)
+- Mode: transcription + fault-injection
+- Spec: `execution_models/ibkr_rebalance/L4_bidirectional_fx_and_settlement/02_models/L4_BidirectionalFxAndSettlement_v2.tla` (v1 frozen at `L4_BidirectionalFxAndSettlement.tla`)
+- Properties checked: `TypeOK`, `NoMarginBorrowingUSD`, `NoMarginBorrowingHKD`, `NoDuplicateFxConversion`, `NoBuyOverspendAfterFx`, `FxDeadbandHonored`, `ZeroDeadlock` + TLC native deadlock check across 9 scenarios (incl. `US_AUTO_FX_FEE_BOUNDARY` `R-FX-1` witness) (ALL PASS: 5,795 distinct / 7,644 generated in `_v2.cfg`, depth 16, 1s; 7,284 distinct / 9,416 generated in `_v2_scale.cfg`, depth 17, 1s; 25/25 actions covered, 0 dead actions)
+- Scope verified: Bidirectional `USD <-> HKD` in `execute_market_rebalance(..., auto_fx_rebalance=True)` & `execute_fx_rebalance_only(...)`, `_compute_usd_fx_required` USD rounding+commission buffer (`FxFeeUsd`), `min_fx_rebalance_usd` deadband, `FXCONV -> IDEALPRO` fallback + `get_positions()` Virtual FX exclusion, `ZERO_MARGIN_FX_GUARD` & `ZERO_MARGIN_HKD_FX_GUARD` (same-session `T+2` SEHK sell netting), `L2-B1` USD `T+2` unsettled FX isolation & `require_settled_hkd`, Phase B cash reservation (blocked/rejected/disallowed/working FX), crash-before/after-FX-checkpoint retry idempotency, and IBKR `SettledCash = cleared - worst_outflow` multi-day clearing.
+- Finding: retired(fixed, validated by L4_BidirectionalFxAndSettlement_v2) — Review Finding `R-FX-1` (`#149`): `USD -> HKD` `ZERO_MARGIN_FX_GUARD` omitted `round(fx_req_usd)` & IBKR `$2.00` FX commission buffer; fixed via `_compute_usd_fx_required` (`policy.py:310-324, 1423-1546, 1914-1925`).
+- Exports: terminal execution-layer closure (`L0..L4`) for BoB #1 bidirectional FX & settlement
+- Last synced: 2026-11-27 (`anchors.lock`)
+
+## strategies_models / bob1_strategy_alignment / L0_bob1_invariants_and_lifecycle — retired (2026-11-27)
+- Mode: transcription + fault-injection
+- Spec: `strategies_models/bob1_strategy_alignment/L0_bob1_invariants_and_lifecycle/02_models/L0_Bob1StrategyAlignment_v2.tla` (pre-fix evidence frozen at `L0_Bob1StrategyAlignment.tla`)
+- Properties checked: `TypeOK`, `ZeroLeverageAndNonNegative`, `UsAwV4Stag2WContract`, `UsSqmV2HysteresisContract`, `HkEtfV2OrthogonalShockContract`, `HkBcV2L1NtzContract`, `HrpStrategicAllocatorContract` (ALL PASS across BOTH `HasPrevPlanModes = {TRUE, FALSE}`: 4,242 distinct / 9,122 generated in `_v2.cfg`, depth 8, 4s; 53,402 distinct / 116,522 generated in `_v2_scale.cfg`, depth 11, 24s; 5/5 actions covered, 0 dead actions)
+- Finding: retired(fixed, validated by L0_Bob1StrategyAlignment_v2) — Candidate `L0-A`: monthly-boundary same-day re-run without `previous_plan` dropped `state_dir/bob1_allocation_state.json` (`last_eval_asof < target_asof` -> `False` -> `None`), bypassing the `3%` drift band, mutating live sleeve weights, and clobbering `bob1_allocation_state.json`.
+- Fix: `portfolio_alloc.py:402-475, 887-947` (O(1) shallow `AllocationState.prior_state` snapshot), `composite.py:520-570` (`_resolve_prev_allocation_state` unwraps `loaded.prior_allocation_state()` when `loaded_asof == target_asof`), and `composite.py:677-690` (`SleeveDayRecord` JSON-precision canonicalization for bit-for-bit same-day `plan_sha256` idempotency).
+- Exports: end-to-end BoB #1 4-sleeve + monthly HRP Strategic Allocator alignment & same-day re-run idempotency guarantees
+- Last synced: 2026-11-27 (`anchors.lock`)

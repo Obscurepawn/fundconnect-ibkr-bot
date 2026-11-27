@@ -425,6 +425,12 @@ class FakeTwsServer:
     def usdhkd_mid(self) -> float:
         return 0.5 * (self.usdhkd_bid + self.usdhkd_ask)
 
+    def set_usdhkd_quote(self, *, bid: float, ask: float) -> None:
+        if bid <= 0.0 or ask < bid:
+            raise ValueError(f"Invalid USD.HKD quote bid={bid}, ask={ask}")
+        self.usdhkd_bid = float(bid)
+        self.usdhkd_ask = float(ask)
+
     def set_position(
         self,
         canon_symbol: str,
@@ -575,11 +581,15 @@ class FakeTwsServer:
         order_ref: str = "MANUAL-TWS",
     ) -> ServerOrderRecord:
         """Inject a manual order placed via TWS desktop UI (`clientId = -1`, `orderId = 0`)."""
-        code, _, suffix = canon_symbol.rpartition(".")
-        if suffix.upper() == "HK":
-            contract = Stock(symbol=str(int(code)), exchange="SEHK", currency="HKD")
+        contract: Any
+        if canon_symbol == "USD.HKD":
+            contract = Forex("USDHKD", exchange="IDEALPRO")
         else:
-            contract = Stock(symbol=code.upper(), exchange="SMART", currency="USD")
+            code, _, suffix = canon_symbol.rpartition(".")
+            if suffix.upper() == "HK":
+                contract = Stock(symbol=str(int(code)), exchange="SEHK", currency="HKD")
+            else:
+                contract = Stock(symbol=code.upper(), exchange="SMART", currency="USD")
         self._qualify_one(contract, client_id=-1)
         perm_id = self._alloc_perm_id()
         order = LimitOrder(
@@ -750,6 +760,28 @@ class FakeTwsServer:
 
         sec_type = str(getattr(rec.contract, "secType", "STK") or "STK").upper()
         if sec_type == "CASH":
+            fx_script = self.scripts.get(rec.canon_symbol or "USD.HKD")
+            if not is_modify and fx_script is not None and fx_script.reject_on_place is not None:
+                err_code, err_msg, term_st = fx_script.reject_on_place
+                self._emit_error(rec.order_id, err_code, err_msg, rec.client_id)
+                rec.status = term_st
+                return False
+            sym = str(getattr(rec.contract, "symbol", "") or "").upper()
+            ccy_fx = str(getattr(rec.contract, "currency", "") or "").upper()
+            exch_fx = str(getattr(rec.contract, "exchange", "IDEALPRO") or "IDEALPRO").upper()
+            if (
+                (sym, ccy_fx) != ("USD", "HKD")
+                or exch_fx not in ("IDEALPRO", "FXCONV")
+                or (exch_fx == "FXCONV" and self.reject_fxconv)
+            ):
+                self._emit_error(
+                    rec.order_id,
+                    200,
+                    f"Unknown CASH contract {sym}.{ccy_fx}@{exch_fx}",
+                    rec.client_id,
+                )
+                rec.status = "Inactive"
+                return False
             if str(order.orderType).upper() == "LMT" and not _is_exact_tick_multiple(
                 float(order.lmtPrice), Decimal("0.00005")
             ):
@@ -762,13 +794,38 @@ class FakeTwsServer:
                 )
                 rec.status = "Inactive"
                 return False
-            if str(getattr(rec.contract, "exchange", "IDEALPRO")).upper() == "IDEALPRO" and qty < 25_000:
+            if exch_fx == "IDEALPRO" and qty < 25_000:
                 self._emit_error(
                     rec.order_id,
                     399,
                     "Order Message: Your order size is below the IdealPro minimum and will be routed as an odd lot order.",
                     rec.client_id,
                 )
+            if self.account_type == "CASH":
+                if action == "SELL" and qty > self.settled_cash("USD") + 1e-6:
+                    self._emit_error(
+                        rec.order_id,
+                        201,
+                        "Order rejected - Reason: Cash account settled USD insufficient for USD.HKD SELL",
+                        rec.client_id,
+                    )
+                    rec.status = "Inactive"
+                    return False
+                if action == "BUY":
+                    est_rate = (
+                        float(order.lmtPrice)
+                        if str(order.orderType).upper() == "LMT"
+                        else self.usdhkd_ask
+                    )
+                    if qty * est_rate > self.settled_cash("HKD") + 1e-6:
+                        self._emit_error(
+                            rec.order_id,
+                            201,
+                            "Order rejected - Reason: Cash account settled HKD insufficient for USD.HKD BUY",
+                            rec.client_id,
+                        )
+                        rec.status = "Inactive"
+                        return False
             return True
 
         canon = rec.canon_symbol
@@ -980,10 +1037,22 @@ class FakeTwsServer:
             )
             signed_usd = usd_qty
 
-        # Critical IBKR distinction: IDEALPRO opens a Virtual FX Position; FXCONV does NOT!
+        # Critical IBKR distinction: IDEALPRO opens/adjusts a Virtual FX Position; FXCONV does NOT!
         if exch == "IDEALPRO":
-            self.virtual_fx_usd_position += signed_usd
-            self.virtual_fx_avg_rate = fill_rate
+            prev_pos = self.virtual_fx_usd_position
+            new_pos = prev_pos + signed_usd
+            if abs(new_pos) <= 1e-6:
+                self.virtual_fx_usd_position = 0.0
+                self.virtual_fx_avg_rate = 0.0
+            elif prev_pos * signed_usd > 0.0:
+                self.virtual_fx_avg_rate = (
+                    (abs(prev_pos) * self.virtual_fx_avg_rate) + (abs(signed_usd) * fill_rate)
+                ) / abs(new_pos)
+                self.virtual_fx_usd_position = new_pos
+            else:
+                self.virtual_fx_usd_position = new_pos
+                if prev_pos == 0.0 or (prev_pos * new_pos) < 0.0:
+                    self.virtual_fx_avg_rate = fill_rate
 
         rec.filled = usd_qty
         rec.remaining = 0.0
@@ -1006,13 +1075,18 @@ class FakeTwsServer:
         lmt = float(getattr(rec.order, "lmtPrice", 0.0) or 0.0)
 
         if sec_type == "CASH":
+            fx_script = self.scripts.get(rec.canon_symbol or "USD.HKD")
+            fill_rate: float | None = None
             if ord_type == "MKT":
-                rate = self.usdhkd_bid if action == "SELL" else self.usdhkd_ask
-                self._apply_fx_fill(rec, float(rec.order.totalQuantity), rate)
-            elif action == "SELL" and lmt <= self.usdhkd_bid:
-                self._apply_fx_fill(rec, float(rec.order.totalQuantity), self.usdhkd_bid)
-            elif action == "BUY" and lmt >= self.usdhkd_ask:
-                self._apply_fx_fill(rec, float(rec.order.totalQuantity), self.usdhkd_ask)
+                fill_rate = self.usdhkd_bid if action == "SELL" else self.usdhkd_ask
+            elif action == "SELL" and lmt <= self.usdhkd_bid + 1e-9:
+                fill_rate = self.usdhkd_bid
+            elif action == "BUY" and lmt >= self.usdhkd_ask - 1e-9:
+                fill_rate = self.usdhkd_ask
+            if fill_rate is not None:
+                if fx_script is not None and fx_script.fill_price_override is not None:
+                    fill_rate = fx_script.fill_price_override
+                self._apply_fx_fill(rec, float(rec.order.totalQuantity), fill_rate)
             self._sync_record_to_clients(rec)
             return
 
@@ -1109,6 +1183,11 @@ class FakeTwsServer:
         if self.emit_ledger_cash_tags:
             d0 = 20261116 + self.current_day
             d1 = d0 + 1
+            d2 = d0 + 2
+            usd_d1 = self.clearing_balance_on_day("USD", self.current_day + 1)
+            usd_d2 = self.clearing_balance_on_day("USD", self.current_day + 2)
+            hkd_d1 = self.clearing_balance_on_day("HKD", self.current_day + 1)
+            hkd_d2 = self.clearing_balance_on_day("HKD", self.current_day + 2)
             return [
                 AccountValue("$LEDGER-CashBalance", f"{usd_cb:.6f}", "USD", account=self.account_id),
                 AccountValue(
@@ -1116,7 +1195,7 @@ class FakeTwsServer:
                 ),
                 AccountValue(
                     "SettledCashByDate",
-                    f"{d0}:{usd_sc:.8f};{d1}:{usd_cb:.8f}",
+                    f"{d0}:{usd_sc:.8f};{d1}:{usd_d1:.8f};{d2}:{usd_d2:.8f}",
                     "USD",
                     account=self.account_id,
                 ),
@@ -1126,7 +1205,7 @@ class FakeTwsServer:
                 ),
                 AccountValue(
                     "SettledCashByDate",
-                    f"{d0}:{hkd_sc:.8f};{d1}:{hkd_cb:.8f}",
+                    f"{d0}:{hkd_sc:.8f};{d1}:{hkd_d1:.8f};{d2}:{hkd_d2:.8f}",
                     "HKD",
                     account=self.account_id,
                 ),
@@ -1613,11 +1692,14 @@ class FakeIB:
         order.permId = perm_id
 
         sec_type = str(getattr(contract, "secType", "STK") or "STK").upper()
-        canon_sym = (
-            None
-            if sec_type == "CASH"
-            else self._server._resolve_stock_canon(contract, client_id=self.clientId, req_id=oid)
-        )
+        if sec_type == "CASH":
+            fx_sym = str(getattr(contract, "symbol", "") or "").upper()
+            fx_ccy = str(getattr(contract, "currency", "") or "").upper()
+            canon_sym: str | None = "USD.HKD" if (fx_sym, fx_ccy) == ("USD", "HKD") else None
+        else:
+            canon_sym = self._server._resolve_stock_canon(
+                contract, client_id=self.clientId, req_id=oid
+            )
         rec = ServerOrderRecord(
             perm_id=perm_id,
             client_id=self.clientId,

@@ -1,5 +1,5 @@
 [Unit]
-Description=FundConnect Weekly Composite Plan Generator (Monday 08:35 HKT)
+Description=FundConnect Weekly BoB #1 Composite Plan Generator (Friday 09:15 HKT)
 After=network-online.target
 Wants=network-online.target
 
@@ -8,6 +8,6 @@ Type=oneshot
 WorkingDirectory=%h/fundconnect-ibkr-bot
 EnvironmentFile=-%h/fundconnect-ibkr-bot/.env
 EnvironmentFile=-%E/fundconnect-bot/env
-ExecStart=%h/fundconnect-ibkr-bot/.venv/bin/fundconnect-bot plan --refresh-data --sync-ibkr-holdings --data-dir data --out-dir plans
+ExecStart=%h/fundconnect-ibkr-bot/.venv/bin/fundconnect-bot plan --strategy-profile bob1 --rebalance-day friday --refresh-data --sync-ibkr-holdings --data-dir data --out-dir plans --state-dir state
 StandardOutput=append:%h/fundconnect-ibkr-bot/logs/plan.log
 StandardError=append:%h/fundconnect-ibkr-bot/logs/plan.log
