@@ -7,20 +7,20 @@ EXTENDS Integers, FiniteSets, TLC
 \*
 \* Fixes verified in v2 (retiring Candidate L0-A):
 \*   - Fix L0-A1: AllocationState.prior_state shallow O(1) pre-evaluation snapshot
-\*                (src/fundconnect_bot/strategies/portfolio_alloc.py:402-475, 887-947)
+\*                (src/fundconnect_bot/strategies/portfolio_alloc.py:495-565, 1023-1096)
 \*   - Fix L0-A2: _resolve_prev_allocation_state unwraps loaded.prior_allocation_state() when
-\*                loaded.last_eval_asof == target_asof (src/fundconnect_bot/strategies/composite.py:520-570)
+\*                loaded.last_eval_asof == target_asof (src/fundconnect_bot/strategies/composite.py:522-572)
 \*   - Fix L0-A3: SleeveDayRecord JSON-precision canonicalization on state_dir load/bootstrap
-\*                (src/fundconnect_bot/strategies/composite.py:677-690)
+\*                (src/fundconnect_bot/strategies/composite.py:680-693)
 \*
 \* CONSTANTS
 \*   MaxWeeks          - multi-week / multi-month lifecycle horizon (3 primary: M1W1, M1W2, M2W1; 4 scale: +M2W2)
 \*   MaxSameDayReruns  - max repeated same-day re-runs per week (1 primary; 2 scale -> verifies Run 1 -> Run 2 -> Run 3)
 \*   HasPrevPlanModes  - BOOLEAN domain modeling CLI intact plans/ (TRUE) vs state_dir-only / pruned plans/ (FALSE)
-\*                       (src/fundconnect_bot/cli.py:367-378, 392; src/fundconnect_bot/strategies/composite.py:520-570)
+\*                       (src/fundconnect_bot/cli.py:368-379, 393; src/fundconnect_bot/strategies/composite.py:522-572)
 \*   AllocRegimes      - monthly allocator regime set exercising HRP bounds, slack recycling (active vs all-idle),
 \*                       Rattray negative-trend damping (mixed vs all-negative SHY overflow), and <3% drift retention
-\*                       (src/fundconnect_bot/strategies/portfolio_alloc.py:307-366, 718-971)
+\*                       (src/fundconnect_bot/strategies/portfolio_alloc.py:400-458, 808-1120)
 \*   SleeveBundles     - covering regime bundles across US Macro v4, US SQM v2, HK ETF v2, and HK BlueChip v2
 \*
 \* VARIABLES
@@ -29,10 +29,10 @@ EXTENDS Integers, FiniteSets, TLC
 \*   phase             - lifecycle phase in {"EVAL_WEEK", "AFTER_EVAL", "DONE"}
 \*                       DENOTES: weekly evaluation vs optional same-day re-runs / commit-and-advance
 \*   has_prev_plan     - whether strictly older previous_plan (plan_*.json) is supplied to build_weekly_plan
-\*                       (src/fundconnect_bot/cli.py:392, 445; src/fundconnect_bot/strategies/composite.py:534, 642)
+\*                       (src/fundconnect_bot/cli.py:393, 444; src/fundconnect_bot/strategies/composite.py:536, 645)
 \*                       DENOTES: TRUE (CLI with prior plan file) vs FALSE (state_dir-only / direct build_weekly_plan)
 \*   max_hist_used     - latest history session date read by allocator (must stay <= week for PIT causality)
-\*                       (src/fundconnect_bot/strategies/portfolio_alloc.py:569-571, 761)
+\*                       (src/fundconnect_bot/strategies/portfolio_alloc.py:660-662, 863)
 \*                       DENOTES: witness for strictly causal <= asof_date data slicing
 \*
 \*   --- Sleeve 1: US Macro All-Weather v4 (src/fundconnect_bot/strategies/us_macro.py:350-404, 646-973, 1125-1257) ---
@@ -75,21 +75,21 @@ EXTENDS Integers, FiniteSets, TLC
 \*   hk_bc_prev_w      - prior week's HK BC sleeve weights (for L1-NTZ & <2.5% micro-trade filter check)
 \*   hk_bc_regime      - last HK BC regime evaluated in {"COLD_START","IN_NTZ","MICRO_DELTA","REBALANCE_CAP","EXIT_BELOW_MIN"}
 \*
-\*   --- Monthly HRP Strategic Allocator & Persistence (src/fundconnect_bot/strategies/portfolio_alloc.py:402-475, 718-971; src/fundconnect_bot/strategies/composite.py:520-570, 838-846) ---
+\*   --- Monthly HRP Strategic Allocator & Persistence (src/fundconnect_bot/strategies/portfolio_alloc.py:495-565, 808-1120; src/fundconnect_bot/strategies/composite.py:522-572, 816-861) ---
 \*   alloc_w           - live 4-sleeve allocation weights [us_macro, us_sqm, hk_etf, hk_bluechip]
-\*                       (src/fundconnect_bot/strategies/portfolio_alloc.py:900-952)
+\*                       (src/fundconnect_bot/strategies/portfolio_alloc.py:1047-1100)
 \*   alloc_shy         - live Rattray all-negative overflow weight routed strictly to SHY.US
-\*                       (src/fundconnect_bot/strategies/portfolio_alloc.py:364-365; src/fundconnect_bot/strategies/composite.py:860-867)
+\*                       (src/fundconnect_bot/strategies/portfolio_alloc.py:456-457; src/fundconnect_bot/strategies/composite.py:875-882)
 \*   alloc_action      - last allocator action in {"NONE","INITIALIZED","REBALANCED","RETAINED_DRIFT_BAND","RETAINED_INTRA_MONTH"}
-\*                       (src/fundconnect_bot/strategies/portfolio_alloc.py:776, 918, 948)
+\*                       (src/fundconnect_bot/strategies/portfolio_alloc.py:878, 1065, 1096)
 \*   alloc_regime      - last monthly boundary allocator regime evaluated
-\*   alloc_slack_fired - witness: TRUE iff excess-slack >45% recycling fired on last monthly eval (src/fundconnect_bot/strategies/portfolio_alloc.py:325)
-\*   alloc_all_neg     - witness: TRUE iff all 4 sleeves had negative 126d trend on last monthly eval (src/fundconnect_bot/strategies/portfolio_alloc.py:358-365)
-\*   alloc_eval_month  - last_eval_month in AllocationState (0 = none, 1 = M1, 2 = M2) (src/fundconnect_bot/strategies/portfolio_alloc.py:408)
-\*   alloc_eval_asof   - last_eval_asof week in AllocationState (0 = none, 1..MaxWeeks) (src/fundconnect_bot/strategies/portfolio_alloc.py:409)
-\*   prev_plan_alloc   - shallow AllocationState embedded in strictly older previous_plan (src/fundconnect_bot/strategies/composite.py:534-544)
+\*   alloc_slack_fired - witness: TRUE iff excess-slack >45% recycling fired on last monthly eval (src/fundconnect_bot/strategies/portfolio_alloc.py:418)
+\*   alloc_all_neg     - witness: TRUE iff all 4 sleeves had negative 126d trend on last monthly eval (src/fundconnect_bot/strategies/portfolio_alloc.py:450-457)
+\*   alloc_eval_month  - last_eval_month in AllocationState (0 = none, 1 = M1, 2 = M2) (src/fundconnect_bot/strategies/portfolio_alloc.py:501)
+\*   alloc_eval_asof   - last_eval_asof week in AllocationState (0 = none, 1..MaxWeeks) (src/fundconnect_bot/strategies/portfolio_alloc.py:502)
+\*   prev_plan_alloc   - shallow AllocationState embedded in strictly older previous_plan (src/fundconnect_bot/strategies/composite.py:536-546)
 \*   disk_alloc        - persisted AllocationState (with shallow O(1) prior_state!) in state_dir/bob1_allocation_state.json
-\*                       (src/fundconnect_bot/strategies/portfolio_alloc.py:412-438; src/fundconnect_bot/strategies/composite.py:546-570, 838-846)
+\*                       (src/fundconnect_bot/strategies/portfolio_alloc.py:505-531; src/fundconnect_bot/strategies/composite.py:548-572, 816-861)
 \*   first_run_alloc_w - live sleeve weights emitted by Run 1 on current week (for same-day re-run idempotency check)
 \*   first_run_shy     - shy_overflow emitted by Run 1 on current week
 \*   first_run_action  - allocator action emitted by Run 1 on current week
@@ -100,9 +100,9 @@ EXTENDS Integers, FiniteSets, TLC
 \*
 \* ACTIONS
 \*   EvalWeekPlan      - execute build_weekly_plan(asof=week+1) across all 4 sleeves + monthly allocator + disk save
-\*                       (src/fundconnect_bot/strategies/composite.py:657-884)
+\*                       (src/fundconnect_bot/strategies/composite.py:660-899)
 \*   RerunSameDay      - re-execute build_weekly_plan(asof=week) on the SAME day (verifies Fix L0-A1/A2/A3!)
-\*                       (src/fundconnect_bot/cli.py:381-455; src/fundconnect_bot/strategies/composite.py:520-570, 838-846)
+\*                       (src/fundconnect_bot/cli.py:382-454; src/fundconnect_bot/strategies/composite.py:522-572, 816-861)
 \*   CommitAndContinue - finalize current week into prev_plan_alloc (if has_prev_plan) and advance to next week or DONE
 \*   Terminate         - terminal stutter at phase = "DONE" (enables strict TLC deadlock checking)
 \* =========================================================================
@@ -342,7 +342,7 @@ ComputeHkBcStep(reg, prev_w, is_cold) ==
     IN w_map
 
 \* ---- Monthly HRP Strategic Allocator with Fix L0-A1/A2 shallow prior_state ----
-\* (src/fundconnect_bot/strategies/portfolio_alloc.py:402-475, 718-971; src/fundconnect_bot/strategies/composite.py:520-570, 838-846)
+\* (src/fundconnect_bot/strategies/portfolio_alloc.py:495-565, 808-1120; src/fundconnect_bot/strategies/composite.py:522-572, 816-861)
 SleeveNames == {"us_macro", "us_sqm", "hk_etf", "hk_bluechip"}
 ZeroAllocW == [k \in SleeveNames |-> 0]
 NullShallow == [valid |-> FALSE, w |-> ZeroAllocW, shy |-> 0, eval_month |-> 0, eval_asof |-> 0]
@@ -380,11 +380,11 @@ MaxAllocDrift(w1, shy1, w2, shy2) ==
              Abs(shy1 - shy2))
     )
 
-\* Verbatim fixed _resolve_prev_allocation_state (src/fundconnect_bot/strategies/composite.py:520-570)
-\* - If previous_plan.asof_date < target_asof: return previous_plan's AllocationState (:534-544)
-\* - Else from state_dir/bob1_allocation_state.json (:546-570):
-\*   - If loaded_asof < target_asof: return loaded (:553-554)
-\*   - If loaded_asof == target_asof: unwrap loaded.prior_allocation_state() if prior_asof < target_asof (:555-569)
+\* Verbatim fixed _resolve_prev_allocation_state (src/fundconnect_bot/strategies/composite.py:522-572)
+\* - If previous_plan.asof_date < target_asof: return previous_plan's AllocationState (:536-546)
+\* - Else from state_dir/bob1_allocation_state.json (:548-572):
+\*   - If loaded_asof < target_asof: return loaded (:555-556)
+\*   - If loaded_asof == target_asof: unwrap loaded.prior_allocation_state() if prior_asof < target_asof (:557-571)
 ResolvePrevAllocStateV2(target_w, use_prev_plan, p_alloc, d_alloc) ==
     IF use_prev_plan /\ p_alloc.valid /\ p_alloc.eval_asof < target_w
     THEN p_alloc
@@ -396,8 +396,8 @@ ResolvePrevAllocStateV2(target_w, use_prev_plan, p_alloc, d_alloc) ==
          ELSE NullShallow
     ELSE NullShallow
 
-\* Verbatim fixed compute_bob1_monthly_allocation (src/fundconnect_bot/strategies/portfolio_alloc.py:718-971)
-\* Persists shallow O(1) prior_state = ToShallow(prev_st) whenever prev_st.eval_asof /= target_w (:887-898)
+\* Verbatim fixed compute_bob1_monthly_allocation (src/fundconnect_bot/strategies/portfolio_alloc.py:808-1120)
+\* Persists shallow O(1) prior_state = ToShallow(prev_st) whenever prev_st.eval_asof /= target_w (:1023-1034)
 RunMonthlyAllocatorV2(target_w, prev_st, prev_disk_prior, areg) ==
     LET ym == MonthOf(target_w)
         is_boundary == (~prev_st.valid \/ prev_st.eval_month /= ym)
@@ -420,7 +420,7 @@ RunMonthlyAllocatorV2(target_w, prev_st, prev_disk_prior, areg) ==
                        IN [w |-> d_w, shy |-> prev_st.shy, slack_fired |-> FALSE, all_neg |-> (prev_st.shy > 0)]
                    ELSE ComputeMonthlyProposed(areg)
                drift == IF prev_st.valid THEN MaxAllocDrift(prop.w, prop.shy, prev_st.w, prev_st.shy) ELSE 1000
-               drift_ok == (drift >= 30)  \* 3% drift band (src/fundconnect_bot/strategies/portfolio_alloc.py:885)
+               drift_ok == (drift >= 30)  \* 3% drift band (src/fundconnect_bot/strategies/portfolio_alloc.py:1021)
            IN IF prev_st.valid /\ ~drift_ok THEN
                   [w |-> prev_st.w, shy |-> prev_st.shy, action |-> "RETAINED_DRIFT_BAND",
                    slack_fired |-> prop.slack_fired, all_neg |-> prop.all_neg,
@@ -518,7 +518,7 @@ EvalWeekPlan ==
               \* 1. Monthly HRP Strategic Allocator (Fix L0-A1/A2/A3; strictly PIT <= next_w)
               p_st     == ResolvePrevAllocStateV2(next_w, has_prev_plan, prev_plan_alloc, disk_alloc)
               a_res    == RunMonthlyAllocatorV2(next_w, p_st, disk_alloc.prior, areg)
-              \* Verbatim src/fundconnect_bot/strategies/composite.py:838-846 persistence guard
+              \* Verbatim src/fundconnect_bot/strategies/composite.py:850-861 persistence guard
               new_disk == IF (~disk_alloc.valid \/ disk_alloc.eval_asof <= next_w)
                           THEN a_res.updated
                           ELSE disk_alloc

@@ -42,11 +42,13 @@ from .hk_etf import compute_hk_etf_targets, compute_hk_etf_v2_targets
 from .portfolio_alloc import (
     AllocationDecision,
     AllocationState,
+    AllocatorMode,
     SleeveDayRecord,
     SleeveHistoryStore,
     bootstrap_sleeve_history_from_cache,
     compute_bob1_monthly_allocation,
     load_allocation_state,
+    parse_allocator_mode,
     save_allocation_state,
     update_or_bootstrap_sleeve_history,
 )
@@ -522,7 +524,7 @@ def _resolve_prev_allocation_state(
     *,
     previous_plan: WeeklyPlan | None,
     state_dir: Path | None,
-    allocator_mode: Literal["hrp_strategic", "minvar_lw"],
+    allocator_mode: AllocatorMode,
 ) -> AllocationState | None:
     """Resolve strictly older PIT-causal `AllocationState` from `previous_plan` or `state_dir`.
 
@@ -584,10 +586,11 @@ def build_weekly_plan(
     previous_plan: WeeklyPlan | None = None,
     generated_at_utc: datetime | None = None,
     strategy_profile: Literal["hybrid-c", "bob1"] = "hybrid-c",
-    allocator_mode: Literal["hrp_strategic", "minvar_lw"] = "hrp_strategic",
+    allocator_mode: AllocatorMode = "hrp_strategic",
     state_dir: Path | None = None,
 ) -> WeeklyPlan:
     """Compute immutable weekly execution plan across all 4 strategies (`hybrid-c` v1 or `bob1`)."""
+    allocator_mode = parse_allocator_mode(allocator_mode)
     eff_us_cache = us_cache_dir or data_dir
     eff_hk_cache = hk_cache_dir or data_dir
 
@@ -811,8 +814,19 @@ def build_weekly_plan(
 
         # Persist causal sleeve history & monthly allocation state only under explicit `state_dir`
         if state_dir is not None:
-            if history_store is not None and (
-                history_store.last_date is None or target_asof >= history_store.last_date
+            hist_path = state_dir / "bob1_sleeve_history.json"
+            existing_hist_last: date | None = None
+            if hist_path.exists():
+                try:
+                    existing_hist_last = SleeveHistoryStore.load(hist_path).last_date
+                except (ValueError, KeyError):
+                    existing_hist_last = None
+            is_live_or_newer = existing_hist_last is None or target_asof >= existing_hist_last
+
+            if (
+                is_live_or_newer
+                and history_store is not None
+                and (history_store.last_date is None or target_asof >= history_store.last_date)
             ):
                 if history_store.records:
                     cur_nav_map = history_store.records[-1].nav
@@ -834,11 +848,11 @@ def build_weekly_plan(
                             "weights": clean_w,
                             "cash": round(max(0.0, 1.0 - sum(clean_w.values())), 8),
                         }
-                history_store.save(state_dir / "bob1_sleeve_history.json")
+                history_store.save(hist_path)
             if alloc_decision is not None:
                 alloc_state_path = state_dir / "bob1_allocation_state.json"
                 existing_alloc = load_allocation_state(alloc_state_path)
-                if (
+                if is_live_or_newer and (
                     existing_alloc is None
                     or existing_alloc.last_eval_asof is None
                     or existing_alloc.last_eval_asof <= target_asof.isoformat()

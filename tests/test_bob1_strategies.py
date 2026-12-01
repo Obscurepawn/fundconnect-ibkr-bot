@@ -46,11 +46,15 @@ from fundconnect_bot.strategies.portfolio_alloc import (
     AllocationState,
     SleeveDayRecord,
     SleeveHistoryStore,
+    active_risk_hrp,
     apply_excess_slack_recycling,
     apply_rattray_negative_trend_damp,
     bootstrap_sleeve_history_from_cache,
+    build_active_risk_lw_cov,
+    build_annualized_lw_cov,
     compute_bob1_monthly_allocation,
     load_allocation_state,
+    parse_allocator_mode,
     project_bounded_simplex,
     save_allocation_state,
     solve_hrp,
@@ -904,4 +908,451 @@ def test_l0a_regression_build_weekly_plan_month2_drift_band_same_day_rerun(
     assert p_reb_2.sleeve_diagnostics[BOB1_ALLOCATOR_DIAG_KEY]["action"] == "REBALANCED"
     assert p_reb_2.sleeve_weights == p_reb_1.sleeve_weights
     assert p_reb_2.plan_sha256 == p_reb_1.plan_sha256
+
+
+def test_active_risk_hrp_de_cash_trap_math_and_validation(tmp_path: Path) -> None:
+    """Verify F2 (`active_risk_hrp`) correlation preservation, denominator safety, de-cash-trap
+    monotonicity, strict bounds, mode parsing, and AllocationState JSON persistence round-trip.
+    """
+    rng = np.random.default_rng(20261201)
+    n = 160
+    # Sleeve 2 (hk_etf) simulates a cash-parked defensive regime: tiny realized vol (~2% ann)
+    # because 80% of capital sits in 3053.HK cash, while Sleeves 0/1/3 remain invested (~15% ann).
+    base_rets = rng.normal(0.0003, 0.0095, size=(n, 4))
+    base_rets[:, 2] = rng.normal(0.00005, 0.0012, size=n)
+    slacks = np.full((n, 4), 0.10, dtype=np.float64)
+    slacks[:, 2] = 0.85  # 85% defensive slack -> invested_frac clamped to active_vol_floor=0.35
+
+    cov_raw = build_annualized_lw_cov(base_rets, lookback=126, overlap_k=5, vol_floor=0.05)
+    cov_act = build_active_risk_lw_cov(
+        base_rets, slacks, lookback=126, overlap_k=5, vol_floor=0.05, active_vol_floor=0.35
+    )
+
+    vols_raw = np.sqrt(np.diag(cov_raw))
+    vols_act = np.sqrt(np.diag(cov_act))
+    corr_raw = cov_raw / np.outer(vols_raw, vols_raw)
+    corr_act = cov_act / np.outer(vols_act, vols_act)
+    assert float(np.max(np.abs(corr_act - corr_raw))) < 1e-12
+
+    expected_inv = np.maximum(1.0 - np.mean(slacks[-126:], axis=0), 0.35)
+    assert np.allclose(vols_act, vols_raw / expected_inv, rtol=1e-12, atol=1e-12)
+    assert expected_inv[2] == pytest.approx(0.35, abs=1e-12)
+
+    w_raw = solve_hrp(cov_raw, min_w=0.05, max_w=0.60)
+    w_act = active_risk_hrp(
+        base_rets, slacks, lookback=126, overlap_k=5, min_w=0.05, max_w=0.60, active_vol_floor=0.35
+    )
+    assert float(np.sum(w_act)) == pytest.approx(1.0, abs=1e-12)
+    assert bool(np.all(w_act >= 0.05 - 1e-12)) and bool(np.all(w_act <= 0.60 + 1e-12))
+    # De-cash-trap monotonicity: cash-parked sleeve gets strictly LESS weight than raw HRP
+    assert float(w_act[2]) < float(w_raw[2]) - 0.10
+
+    # Denominator safety at 100% cash (mean_slack == 1.0): zero division-by-zero / NaN
+    all_cash_slacks = np.ones((n, 4), dtype=np.float64)
+    cov_cash = build_active_risk_lw_cov(base_rets, all_cash_slacks, active_vol_floor=0.35)
+    assert bool(np.all(np.isfinite(cov_cash)))
+    assert np.allclose(np.sqrt(np.diag(cov_cash)), vols_raw / 0.35, rtol=1e-12, atol=1e-12)
+
+    # Strict validation for invalid active_vol_floor & allocator_mode
+    with pytest.raises(ValueError, match="active_vol_floor"):
+        build_active_risk_lw_cov(base_rets, slacks, active_vol_floor=0.0)
+    with pytest.raises(ValueError, match="active_vol_floor"):
+        build_active_risk_lw_cov(base_rets, slacks, active_vol_floor=1.2)
+    with pytest.raises(ValueError, match="Unsupported allocator_mode"):
+        parse_allocator_mode("unknown_allocator")
+    assert parse_allocator_mode(None) == "hrp_strategic"
+    assert parse_allocator_mode("active_risk_hrp") == "active_risk_hrp"
+
+    # AllocationState JSON persistence preserves allocator_mode="active_risk_hrp" verbatim
+    st = AllocationState(
+        current_weights={
+            "us_macro": Decimal("0.30000000"),
+            "us_sqm": Decimal("0.40000000"),
+            "hk_etf": Decimal("0.15000000"),
+            "hk_bluechip": Decimal("0.15000000"),
+        },
+        shy_overflow_weight=Decimal("0.00000000"),
+        last_eval_month="2026-11",
+        last_eval_asof="2026-11-26",
+        last_rebalance_asof="2026-11-26",
+        allocator_mode="active_risk_hrp",
+    )
+    st_path = tmp_path / "alloc.json"
+    save_allocation_state(st, st_path)
+    reloaded = load_allocation_state(st_path)
+    assert reloaded is not None
+    assert reloaded.allocator_mode == "active_risk_hrp"
+    assert reloaded.current_weights == st.current_weights
+    with pytest.raises(ValueError, match="Unsupported allocator_mode"):
+        AllocationState.from_dict({**st.to_dict(), "allocator_mode": "typo_mode"})
+
+
+def test_active_risk_hrp_zero_rattray_overflow_all_negative_and_warmup() -> None:
+    """F2 (`active_risk_hrp`) uses warmup prior before `warmup=25` obs and NEVER emits
+    `shy_overflow > 0` even when all 4 sleeves have deeply negative trailing 126d returns.
+    """
+    start = date(2026, 1, 2)
+    records: list[SleeveDayRecord] = []
+    nav = dict.fromkeys(SLEEVE_KEYS, 1.0)
+    rng = np.random.default_rng(42)
+    for i in range(160):
+        d = start + timedelta(days=i)
+        if i == 0:
+            r = dict.fromkeys(SLEEVE_KEYS, 0.0)
+        else:
+            r = {
+                "us_macro": float(-0.0012 + rng.normal(0.0, 0.005)),
+                "us_sqm": float(-0.0015 + rng.normal(0.0, 0.008)),
+                "hk_etf": float(-0.0018 + rng.normal(0.0, 0.004)),
+                "hk_bluechip": float(-0.0020 + rng.normal(0.0, 0.011)),
+            }
+        for k in SLEEVE_KEYS:
+            nav[k] *= 1.0 + r[k]
+        records.append(
+            SleeveDayRecord(
+                session=d,
+                nav=dict(nav),
+                daily_return=r,
+                defensive_slack={
+                    "us_macro": 0.25,
+                    "us_sqm": 0.10,
+                    "hk_etf": 0.75,
+                    "hk_bluechip": 0.40,
+                },
+            )
+        )
+    store = SleeveHistoryStore(records=records)
+
+    # Warmup (<25 return obs): falls back to DEFAULT_WARMUP_PRIOR with shy_overflow == 0
+    dec_warm = compute_bob1_monthly_allocation(
+        records[10].session, store, mode="active_risk_hrp"
+    )
+    assert dec_warm.diagnostics["used_warmup_prior"] is True
+    assert dec_warm.shy_overflow_weight == Decimal("0.00000000")
+    assert dec_warm.sleeve_weights["us_macro"] == Decimal("0.35000000")
+
+    # All-negative 126d regime: hrp_strategic triggers Rattray shy_overflow > 0, active_risk_hrp == 0
+    eval_date = records[-1].session
+    dec_hrp = compute_bob1_monthly_allocation(eval_date, store, mode="hrp_strategic")
+    dec_f2 = compute_bob1_monthly_allocation(eval_date, store, mode="active_risk_hrp")
+    assert dec_hrp.shy_overflow_weight > Decimal("0.00000000")
+    assert dec_f2.shy_overflow_weight == Decimal("0.00000000")
+    assert sum(dec_f2.sleeve_weights.values(), Decimal(0)) == Decimal("1.00000000")
+    for k in SLEEVE_KEYS:
+        assert Decimal("0.05000000") <= dec_f2.sleeve_weights[k] <= Decimal("0.60000000")
+    assert dec_f2.diagnostics["active_vol_floor"] == pytest.approx(0.35)
+    assert dec_f2.diagnostics["mean_slack_126d"]["hk_etf"] == pytest.approx(0.75, abs=1e-6)
+    assert dec_f2.diagnostics["invested_frac_126d"]["hk_etf"] == pytest.approx(0.35, abs=1e-6)
+    assert dec_f2.diagnostics["ann_vols"]["hk_etf"] > dec_f2.diagnostics["raw_ann_vols"]["hk_etf"]
+
+
+_LOOP_ENG_ALLOC_ROOT = Path("/home/obscure/TradeMaster/studies/fundconnect-202611/loop_eng_alloc")
+_PRELOCKBOX_JSON = _LOOP_ENG_ALLOC_ROOT / "data" / "prelockbox_sleeves_le20241231.json"
+
+
+@pytest.mark.skipif(
+    not (_PRELOCKBOX_JSON.exists() and (_LOOP_ENG_ALLOC_ROOT / "track_core_sat" / "allocators_loop1.py").exists()),
+    reason="TradeMaster loop_eng_alloc reference artifacts not present",
+)
+def test_active_risk_hrp_exact_parity_against_loop_eng_alloc_reference() -> None:
+    """Prove exact numerical parity (`<= 1e-12` float / exact Fixed8) between production
+    `active_risk_hrp` and the Blind-Lockbox-promoted `F2_CS1_ActiveRisk_HRP` reference.
+    """
+    import importlib.util
+    import json
+    import sys
+
+    verifier_dir = str(_LOOP_ENG_ALLOC_ROOT / "verifier")
+    track_dir = str(_LOOP_ENG_ALLOC_ROOT / "track_core_sat")
+    inserted: list[str] = []
+    for p in (verifier_dir, track_dir):
+        if p not in sys.path:
+            sys.path.insert(0, p)
+            inserted.append(p)
+    try:
+        spec = importlib.util.spec_from_file_location(
+            "tm_allocators_loop1_ref",
+            _LOOP_ENG_ALLOC_ROOT / "track_core_sat" / "allocators_loop1.py",
+        )
+        assert spec is not None and spec.loader is not None
+        ref_mod = importlib.util.module_from_spec(spec)
+        sys.modules["tm_allocators_loop1_ref"] = ref_mod
+        spec.loader.exec_module(ref_mod)
+    finally:
+        sys.modules.pop("tm_allocators_loop1_ref", None)
+        for p in inserted:
+            if p in sys.path:
+                sys.path.remove(p)
+
+    raw = json.loads(_PRELOCKBOX_JSON.read_text(encoding="utf-8"))
+    dates_str: list[str] = list(raw["dates"])
+    mode_data = raw["modes"]["ibkr_calib"]
+    rets_4 = np.asarray(mode_data["sleeve_returns_4col"], dtype=np.float64)
+    slacks_4 = np.asarray(mode_data["sleeve_slack_4col"], dtype=np.float64)
+
+    # Reconstruct exact causal SleeveHistoryStore matching prelockbox arrays
+    navs = np.cumprod(1.0 + rets_4, axis=0)
+    records = [
+        SleeveDayRecord(
+            session=date.fromisoformat(dates_str[i]),
+            nav={k: float(navs[i, j]) for j, k in enumerate(SLEEVE_KEYS)},
+            daily_return={k: float(rets_4[i, j]) for j, k in enumerate(SLEEVE_KEYS)},
+            defensive_slack={k: float(slacks_4[i, j]) for j, k in enumerate(SLEEVE_KEYS)},
+        )
+        for i in range(len(dates_str))
+    ]
+    store = SleeveHistoryStore(records=records)
+
+    ref_weight_fn = ref_mod.make_active_risk_hrp(active_vol_floor=0.35)()
+    # Check warmup (<25), short history (60 < 126), bear market 2022, and late 2024 boundaries
+    check_indices = [15, 60, 250, 750, 1050, len(dates_str) - 1]
+    for t_idx in check_indices:
+        asof_d = date.fromisoformat(dates_str[t_idx])
+        w_ref = np.asarray(ref_weight_fn(t_idx, dates_str, rets_4, slacks_4), dtype=np.float64)
+
+        dec = compute_bob1_monthly_allocation(asof_d, store, mode="active_risk_hrp")
+        assert dec.shy_overflow_weight == Decimal("0.00000000")
+        w_prod_dec = np.array([float(dec.sleeve_weights[k]) for k in SLEEVE_KEYS], dtype=np.float64)
+        assert float(np.max(np.abs(w_prod_dec - w_ref))) <= 1e-7
+
+        if t_idx >= 25:
+            cov_ref = ref_mod.build_active_risk_cov(
+                rets_4, slacks_4, t_idx, lookback=126, vol_floor=0.05, active_vol_floor=0.35
+            )
+            cov_prod = build_active_risk_lw_cov(
+                rets_4[1 : t_idx + 1],
+                slacks_4[: t_idx + 1],
+                lookback=126,
+                overlap_k=5,
+                vol_floor=0.05,
+                active_vol_floor=0.35,
+            )
+            assert float(np.max(np.abs(cov_prod - cov_ref))) < 1e-12
+            w_prod_f = active_risk_hrp(
+                rets_4[1 : t_idx + 1],
+                slacks_4[: t_idx + 1],
+                lookback=126,
+                overlap_k=5,
+                min_w=0.05,
+                max_w=0.60,
+                vol_floor=0.05,
+                active_vol_floor=0.35,
+            )
+            assert float(np.max(np.abs(w_prod_f - w_ref))) < 1e-12
+
+
+@pytest.mark.skipif(not HAS_TM_BOTH_CACHE, reason="Frozen TradeMaster US/HK caches not present")
+def test_active_risk_hrp_cli_default_mode_switch_and_same_day_idempotency(
+    tmp_path: Path,
+) -> None:
+    """Verify CLI default `active_risk_hrp`, clean `hrp_strategic -> active_risk_hrp` mode switch,
+    and Month-2 `RETAINED_DRIFT_BAND` / `REBALANCED` same-day re-run idempotency.
+    """
+    out_dir = tmp_path / "cli_plans"
+    cli_state = tmp_path / "cli_state"
+    assert (
+        cli_main(
+            [
+                "plan",
+                "--from-cache",
+                "--asof",
+                "2026-11-13",
+                "--us-cache-dir",
+                str(TM_US_CACHE_DIR),
+                "--hk-cache-dir",
+                str(TM_HK_CACHE_DIR),
+                "--out-dir",
+                str(out_dir),
+                "--state-dir",
+                str(cli_state),
+            ]
+        )
+        == 0
+    )
+    p_cli = load_weekly_plan(out_dir / "plan_20261113.json")
+    assert p_cli.summary["strategy_profile"] == "bob1"
+    assert p_cli.summary["allocator_mode"] == "active_risk_hrp"
+    assert Decimal(p_cli.summary["shy_overflow_weight"]) == Decimal("0.00000000")
+    us_b, hk_b = _plan_market_budget_weights(p_cli)
+    assert us_b + hk_b == pytest.approx(1.0, abs=1e-8)
+    persisted_cli = load_allocation_state(cli_state / "bob1_allocation_state.json")
+    assert persisted_cli is not None
+    assert persisted_cli.allocator_mode == "active_risk_hrp"
+    assert "active_risk_hrp" in _format_plan_markdown(p_cli)
+
+    # Mode-switch migration: older hrp_strategic state on disk -> clean active_risk_hrp INITIALIZED
+    # + bit-identical same-day re-run with previous_plan=None
+    asof_m2 = date(2026, 11, 13)
+    fixed_ts = datetime(2026, 11, 14, 0, 0, 0, tzinfo=UTC)
+    hist_src = (cli_state / "bob1_sleeve_history.json").read_text(encoding="utf-8")
+    mig_state = tmp_path / "mig_state"
+    mig_state.mkdir(parents=True, exist_ok=True)
+    (mig_state / "bob1_sleeve_history.json").write_text(hist_src, encoding="utf-8")
+    save_allocation_state(
+        AllocationState(
+            current_weights={
+                "us_macro": Decimal("0.40000000"),
+                "us_sqm": Decimal("0.30000000"),
+                "hk_etf": Decimal("0.20000000"),
+                "hk_bluechip": Decimal("0.10000000"),
+            },
+            shy_overflow_weight=Decimal("0.00000000"),
+            last_eval_month="2026-10",
+            last_eval_asof="2026-10-30",
+            last_rebalance_asof="2026-10-30",
+            allocator_mode="hrp_strategic",
+        ),
+        mig_state / "bob1_allocation_state.json",
+    )
+    p_mig_1 = build_weekly_plan(
+        asof_date=asof_m2,
+        refresh_data=False,
+        us_cache_dir=TM_US_CACHE_DIR,
+        hk_cache_dir=TM_HK_CACHE_DIR,
+        strategy_profile="bob1",
+        allocator_mode="active_risk_hrp",
+        previous_plan=None,
+        state_dir=mig_state,
+        generated_at_utc=fixed_ts,
+    )
+    p_mig_2 = build_weekly_plan(
+        asof_date=asof_m2,
+        refresh_data=False,
+        us_cache_dir=TM_US_CACHE_DIR,
+        hk_cache_dir=TM_HK_CACHE_DIR,
+        strategy_profile="bob1",
+        allocator_mode="active_risk_hrp",
+        previous_plan=None,
+        state_dir=mig_state,
+        generated_at_utc=fixed_ts,
+    )
+    assert p_mig_1.sleeve_diagnostics[BOB1_ALLOCATOR_DIAG_KEY]["action"] == "INITIALIZED"
+    assert p_mig_1.summary["allocator_mode"] == "active_risk_hrp"
+    assert p_mig_2.sleeve_diagnostics[BOB1_ALLOCATOR_DIAG_KEY]["action"] == "INITIALIZED"
+    assert p_mig_2.plan_sha256 == p_mig_1.plan_sha256
+    assert p_mig_2.sleeve_weights == p_mig_1.sleeve_weights
+    persisted_mig = load_allocation_state(mig_state / "bob1_allocation_state.json")
+    assert persisted_mig is not None
+    assert persisted_mig.allocator_mode == "active_risk_hrp"
+    assert persisted_mig.prior_state is None
+
+    # Month-2 RETAINED_DRIFT_BAND same-day re-run under active_risk_hrp
+    band_state = tmp_path / "f2_band_state"
+    band_state.mkdir(parents=True, exist_ok=True)
+    (band_state / "bob1_sleeve_history.json").write_text(hist_src, encoding="utf-8")
+    m1_close_w = {
+        "us_macro": Decimal(p_mig_1.sleeve_weights["us_macro_allweather_v4"])
+        + Decimal("0.00500000"),
+        "us_sqm": Decimal(p_mig_1.sleeve_weights["us_sector_quality_mom_v2"])
+        - Decimal("0.00500000"),
+        "hk_etf": Decimal(p_mig_1.sleeve_weights["hk_etf_southbound_rot_v2"]),
+        "hk_bluechip": Decimal(p_mig_1.sleeve_weights["hk_southbound_bluechip_v2"]),
+    }
+    save_allocation_state(
+        AllocationState(
+            current_weights=m1_close_w,
+            shy_overflow_weight=Decimal("0.00000000"),
+            last_eval_month="2026-10",
+            last_eval_asof="2026-10-30",
+            last_rebalance_asof="2026-10-30",
+            allocator_mode="active_risk_hrp",
+        ),
+        band_state / "bob1_allocation_state.json",
+    )
+    p_b1 = build_weekly_plan(
+        asof_date=asof_m2,
+        refresh_data=False,
+        us_cache_dir=TM_US_CACHE_DIR,
+        hk_cache_dir=TM_HK_CACHE_DIR,
+        strategy_profile="bob1",
+        allocator_mode="active_risk_hrp",
+        previous_plan=None,
+        state_dir=band_state,
+        generated_at_utc=fixed_ts,
+    )
+    p_b2 = build_weekly_plan(
+        asof_date=asof_m2,
+        refresh_data=False,
+        us_cache_dir=TM_US_CACHE_DIR,
+        hk_cache_dir=TM_HK_CACHE_DIR,
+        strategy_profile="bob1",
+        allocator_mode="active_risk_hrp",
+        previous_plan=None,
+        state_dir=band_state,
+        generated_at_utc=fixed_ts,
+    )
+    assert p_b1.sleeve_diagnostics[BOB1_ALLOCATOR_DIAG_KEY]["action"] == "RETAINED_DRIFT_BAND"
+    assert p_b2.sleeve_diagnostics[BOB1_ALLOCATOR_DIAG_KEY]["action"] == "RETAINED_DRIFT_BAND"
+    assert p_b2.plan_sha256 == p_b1.plan_sha256
+    assert p_b2.sleeve_weights == p_b1.sleeve_weights
+
+
+@pytest.mark.skipif(not HAS_TM_BOTH_CACHE, reason="Frozen TradeMaster US/HK caches not present")
+def test_l1a_regression_historical_backfill_cannot_clobber_intra_month_allocation_state(
+    tmp_path: Path,
+) -> None:
+    """Regression test for TLA+ Candidate L1-A (`L1_ActiveRiskHrpAllocator`):
+    After Week 1 (`2026-11-06`) initializes `active_risk_hrp` and Week 2 (`2026-11-13`) runs
+    `RETAINED_INTRA_MONTH` (advancing `bob1_sleeve_history.json` to `2026-11-13` while
+    `last_eval_asof` stays `2026-11-06`), an out-of-order historical backfill for `2026-11-06`
+    under `hrp_strategic` pointing at the live `state_dir` MUST NOT overwrite
+    `bob1_allocation_state.json` or `bob1_sleeve_history.json`.
+    """
+    state_dir = tmp_path / "live_state"
+    fixed_ts = datetime(2026, 11, 14, 0, 0, 0, tzinfo=UTC)
+
+    p_w1 = build_weekly_plan(
+        asof_date=date(2026, 11, 6),
+        refresh_data=False,
+        us_cache_dir=TM_US_CACHE_DIR,
+        hk_cache_dir=TM_HK_CACHE_DIR,
+        strategy_profile="bob1",
+        allocator_mode="active_risk_hrp",
+        previous_plan=None,
+        state_dir=state_dir,
+        generated_at_utc=fixed_ts,
+    )
+    assert p_w1.sleeve_diagnostics[BOB1_ALLOCATOR_DIAG_KEY]["action"] == "INITIALIZED"
+
+    p_w2 = build_weekly_plan(
+        asof_date=date(2026, 11, 13),
+        refresh_data=False,
+        us_cache_dir=TM_US_CACHE_DIR,
+        hk_cache_dir=TM_HK_CACHE_DIR,
+        strategy_profile="bob1",
+        allocator_mode="active_risk_hrp",
+        previous_plan=None,
+        state_dir=state_dir,
+        generated_at_utc=fixed_ts,
+    )
+    assert p_w2.sleeve_diagnostics[BOB1_ALLOCATOR_DIAG_KEY]["action"] == "RETAINED_INTRA_MONTH"
+    live_alloc_before = load_allocation_state(state_dir / "bob1_allocation_state.json")
+    live_hist_before = SleeveHistoryStore.load(state_dir / "bob1_sleeve_history.json")
+    assert live_alloc_before is not None
+    assert live_alloc_before.allocator_mode == "active_risk_hrp"
+    assert live_alloc_before.last_eval_asof == "2026-11-06"
+    assert live_hist_before.last_date == date(2026, 11, 13)
+
+    # Out-of-order historical backfill on 2026-11-06 with legacy hrp_strategic against live state_dir
+    p_bf = build_weekly_plan(
+        asof_date=date(2026, 11, 6),
+        refresh_data=False,
+        us_cache_dir=TM_US_CACHE_DIR,
+        hk_cache_dir=TM_HK_CACHE_DIR,
+        strategy_profile="bob1",
+        allocator_mode="hrp_strategic",
+        previous_plan=None,
+        state_dir=state_dir,
+        generated_at_utc=fixed_ts,
+    )
+    assert p_bf.summary["allocator_mode"] == "hrp_strategic"
+
+    # Live state_dir MUST remain completely intact (active_risk_hrp + history last_date == 2026-11-13)
+    live_alloc_after = load_allocation_state(state_dir / "bob1_allocation_state.json")
+    live_hist_after = SleeveHistoryStore.load(state_dir / "bob1_sleeve_history.json")
+    assert live_alloc_after is not None
+    assert live_alloc_after.to_dict() == live_alloc_before.to_dict()
+    assert live_hist_after.last_date == date(2026, 11, 13)
+
+
 

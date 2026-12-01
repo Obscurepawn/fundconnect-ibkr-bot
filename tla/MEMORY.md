@@ -43,11 +43,20 @@ Running verification index for `/home/obscure/fundconnect-ibkr-bot` (`$WORKSPACE
 - Exports: terminal execution-layer closure (`L0..L4`) for BoB #1 bidirectional FX & settlement
 - Last synced: 2026-11-27 (`anchors.lock`)
 
-## strategies_models / bob1_strategy_alignment / L0_bob1_invariants_and_lifecycle — retired (2026-11-27)
+## strategies_models / bob1_strategy_alignment / L0_bob1_invariants_and_lifecycle — retired (2026-12-01 sync)
 - Mode: transcription + fault-injection
 - Spec: `strategies_models/bob1_strategy_alignment/L0_bob1_invariants_and_lifecycle/02_models/L0_Bob1StrategyAlignment_v2.tla` (pre-fix evidence frozen at `L0_Bob1StrategyAlignment.tla`)
 - Properties checked: `TypeOK`, `ZeroLeverageAndNonNegative`, `UsAwV4Stag2WContract`, `UsSqmV2HysteresisContract`, `HkEtfV2OrthogonalShockContract`, `HkBcV2L1NtzContract`, `HrpStrategicAllocatorContract` (ALL PASS across BOTH `HasPrevPlanModes = {TRUE, FALSE}`: 4,242 distinct / 9,122 generated in `_v2.cfg`, depth 8, 4s; 53,402 distinct / 116,522 generated in `_v2_scale.cfg`, depth 11, 24s; 5/5 actions covered, 0 dead actions)
 - Finding: retired(fixed, validated by L0_Bob1StrategyAlignment_v2) — Candidate `L0-A`: monthly-boundary same-day re-run without `previous_plan` dropped `state_dir/bob1_allocation_state.json` (`last_eval_asof < target_asof` -> `False` -> `None`), bypassing the `3%` drift band, mutating live sleeve weights, and clobbering `bob1_allocation_state.json`.
-- Fix: `portfolio_alloc.py:402-475, 887-947` (O(1) shallow `AllocationState.prior_state` snapshot), `composite.py:520-570` (`_resolve_prev_allocation_state` unwraps `loaded.prior_allocation_state()` when `loaded_asof == target_asof`), and `composite.py:677-690` (`SleeveDayRecord` JSON-precision canonicalization for bit-for-bit same-day `plan_sha256` idempotency).
+- Fix: `portfolio_alloc.py:495-565, 1023-1096` (O(1) shallow `AllocationState.prior_state` snapshot), `composite.py:522-572` (`_resolve_prev_allocation_state` unwraps `loaded.prior_allocation_state()` when `loaded_asof == target_asof`), and `composite.py:680-693` (`SleeveDayRecord` JSON-precision canonicalization for bit-for-bit same-day `plan_sha256` idempotency).
 - Exports: end-to-end BoB #1 4-sleeve + monthly HRP Strategic Allocator alignment & same-day re-run idempotency guarantees
-- Last synced: 2026-11-27 (`anchors.lock`)
+- Last synced: 2026-12-01 (`anchors.lock` — pure line-number shift re-anchoring after F2 `active_risk_hrp` & Fix `L1-A`)
+
+## strategies_models / bob1_strategy_alignment / L1_active_risk_hrp_allocator — retired (2026-12-01)
+- Mode: transcription + fault-injection
+- Spec: `strategies_models/bob1_strategy_alignment/L1_active_risk_hrp_allocator/02_models/L1_ActiveRiskHrpAllocator_v2.tla` (pre-fix evidence frozen at `L1_ActiveRiskHrpAllocator.tla`)
+- Properties checked: `TypeOK`, `ZeroLeverageAndStrictBounds`, `ActiveRiskNoRattrayOverflow`, `ActiveRiskMathAndDeCashTrap`, `ModePreservationAndPriorBound`, `SameDayIdempotency`, `PitCausalityAndBackfillSafety` (ALL PASS across all 3 `AllocatorMode`s, `HasPrevPlanModes = {TRUE, FALSE}`, same-day retries/switches, and out-of-order historical backfills: 7,202 distinct / 31,370 generated in `_v2.cfg`, depth 10, 41s; 29,738 distinct / 146,637 generated in `_v2_scale.cfg`, depth 14, 22s; 7/7 actions covered, 0 dead actions)
+- Finding: retired(fixed, validated by L1_ActiveRiskHrpAllocator_v2) — Candidate `L1-A`: after an intra-month `RETAINED_INTRA_MONTH` week advanced `bob1_sleeve_history.json` (`last_date = W2`) while `bob1_allocation_state.json` kept `last_eval_asof = W1`, an out-of-order historical `--asof W1` run with another `allocator_mode` bypassed `existing_alloc.last_eval_asof <= target_asof` and overwrote live `bob1_allocation_state.json`.
+- Fix: `composite.py:816-861` reads on-disk `existing_hist_last` (`bob1_sleeve_history.json`) and gates both `bob1_sleeve_history.json` and `bob1_allocation_state.json` writes on `is_live_or_newer = existing_hist_last is None or target_asof >= existing_hist_last`; verified by RED->GREEN regression test `test_l1a_regression_historical_backfill_cannot_clobber_intra_month_allocation_state`.
+- Exports: F2 `active_risk_hrp` de-cash-trap denominator safety, `shy_overflow == 0`, strict `[0.05, 0.60]` & `us+hk==1.0` budget conservation, cross-mode migration idempotency, and historical backfill disk protection
+- Last synced: 2026-12-01 (`anchors.lock`)

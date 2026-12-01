@@ -43,6 +43,7 @@ from .strategies.composite import (
     load_weekly_plan,
     save_weekly_plan,
 )
+from .strategies.portfolio_alloc import parse_allocator_mode
 
 DEFAULT_LOCAL_DATA_DIR = Path("/home/obscure/fundconnect-ibkr-bot/data")
 DEFAULT_FALLBACK_US_CACHE = Path("/home/obscure/TradeMaster/data/fundconnect_us")
@@ -180,7 +181,7 @@ def _format_plan_markdown(plan: WeeklyPlan) -> str:
         alloc_mode = str(
             alloc_diag.get("allocator_mode")
             or alloc_diag.get("mode")
-            or plan.summary.get("allocator_mode", "hrp_strategic")
+            or plan.summary.get("allocator_mode", "active_risk_hrp")
         )
         alloc_action = str(alloc_diag.get("action", "EVALUATED"))
         last_eval_month = str(
@@ -420,9 +421,7 @@ def _cmd_plan(args: argparse.Namespace) -> int:
     strategy_profile: Literal["hybrid-c", "bob1"] = (
         "bob1" if args.strategy_profile == "bob1" else "hybrid-c"
     )
-    allocator_mode: Literal["hrp_strategic", "minvar_lw"] = (
-        "minvar_lw" if args.allocator_mode == "minvar_lw" else "hrp_strategic"
-    )
+    allocator_mode = parse_allocator_mode(args.allocator_mode, default="active_risk_hrp")
     if args.cadence == "uniform-1w":
         cadences = SleeveCadences.uniform_1w()
     elif args.cadence == "hybrid-c":
@@ -717,13 +716,13 @@ def build_parser() -> argparse.ArgumentParser:
         "--strategy-profile",
         choices=["bob1", "hybrid-c"],
         default="bob1",
-        help="Composite strategy profile (default bob1: HRP-Strategic + v2/v4 sleeves; hybrid-c: legacy v1)",
+        help="Composite strategy profile (default bob1: ActiveRisk-HRP + v2/v4 sleeves; hybrid-c: legacy v1)",
     )
     p_plan.add_argument(
         "--allocator-mode",
-        choices=["hrp_strategic", "minvar_lw"],
-        default="hrp_strategic",
-        help="BoB #1 monthly causal portfolio allocator mode (default hrp_strategic)",
+        choices=["active_risk_hrp", "hrp_strategic", "minvar_lw"],
+        default="active_risk_hrp",
+        help="BoB #1 monthly causal portfolio allocator mode (default active_risk_hrp: F2 de-cash-trap HRP)",
     )
     p_plan.add_argument(
         "--state-dir",

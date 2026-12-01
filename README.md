@@ -8,9 +8,9 @@
 
 At each completed weekly cutoff (Thursday close via `--rebalance-day friday` for Friday `09:48 HKT` HK / `09:48 ET` US rebalances, or Friday close for Monday rebalances), `fundconnect-bot plan` evaluates four point-in-time (PIT) quantitative sleeves and emits an immutable, SHA-256-verified execution plan (`plan_YYYYMMDD.json` and `plans/latest_plan.json`).
 
-### Default Profile: **BoB #1 (`--strategy-profile bob1`, `--allocator-mode hrp_strategic`)**
+### Default Profile: **BoB #1 (`--strategy-profile bob1`, `--allocator-mode active_risk_hrp`)**
 
-The default CLI profile combines four upgraded BoB #1 sleeves under a monthly causal **HRP-Strategic** top-level portfolio allocator (`portfolio_alloc.py`, pure stdlib + NumPy with 5-day overlapping returns, Ledoit-Wolf shrinkage covariance, Lopez de Prado HRP `[5%, 60%]` box bounds, excess defensive-slack recycling, Rattray 126d negative-trend damping with all-negative `SHY.US` overflow, and a `3%` monthly drift band; pass `--allocator-mode minvar_lw` for Ledoit-Wolf Minimum Variance):
+The default CLI profile combines four upgraded BoB #1 sleeves under the Blind-Lockbox-promoted **F2 (`active_risk_hrp`)** monthly causal top-level portfolio allocator (`portfolio_alloc.py`, pure stdlib + NumPy with 5-day overlapping returns, Ledoit-Wolf shrinkage covariance, Invested-Only Active-Risk Volatility scaling `sigma_i / max(1 - mean_slack_126d, 0.35)` to cure the HRP cash-parking trap, pure Lopez de Prado HRP `[5%, 60%]` box bounds, zero post-hoc Rattray/slack overlays so `shy_overflow=0`, and a `3%` monthly drift band; pass `--allocator-mode hrp_strategic` for legacy HRP-Strategic or `--allocator-mode minvar_lw` for Ledoit-Wolf Minimum Variance):
 
 | Sleeve ID | Dynamic Allocation | Cadence | Universe & Causal Data Inputs | Defensive Safe Haven |
 | :--- | :---: | :---: | :--- | :--- |
@@ -84,11 +84,12 @@ Rather than blindly firing market orders at Monday's open, `fundconnect_bot.exec
 ### Step A — Preview Plans & Bidirectional FX Offline
 
 ```bash
-# Generate BoB #1 HRP-Strategic weekly plan from cached Parquet datasets (default --strategy-profile bob1)
+# Generate BoB #1 ActiveRisk-HRP (F2) weekly plan from cached Parquet datasets (default --strategy-profile bob1 --allocator-mode active_risk_hrp)
 .venv/bin/fundconnect-bot plan --rebalance-day friday --from-cache --out-dir plans --state-dir state
 
-# Generate legacy Hybrid C v1 plan or alternate MinVar-LW allocator
+# Generate legacy Hybrid C v1 plan or alternate HRP-Strategic / MinVar-LW allocators
 .venv/bin/fundconnect-bot plan --strategy-profile hybrid-c --asof 2026-11-13 --from-cache --out-dir plans
+.venv/bin/fundconnect-bot plan --strategy-profile bob1 --allocator-mode hrp_strategic --from-cache --out-dir plans --state-dir state
 .venv/bin/fundconnect-bot plan --strategy-profile bob1 --allocator-mode minvar_lw --from-cache --out-dir plans --state-dir state
 
 # Standalone inter-session settled-cash FX rebalance (dry-run by default; pass --live to submit)
@@ -143,9 +144,9 @@ systemctl --user list-timers 'fundconnect-*'
 If your Linux system uses `cron` with `CRON_TZ` support (note `cli.py` auto-loads `~/.config/fundconnect-bot/env` and `./.env`):
 
 ```cron
-# 1. Friday 09:15 HKT: Refresh IndexOne + Tushare + Cryptoracle and publish BoB #1 plans/latest_plan.json
+# 1. Friday 09:15 HKT: Refresh IndexOne + Tushare + Cryptoracle and publish BoB #1 (F2 ActiveRisk-HRP) plans/latest_plan.json
 CRON_TZ=Asia/Hong_Kong
-15 9 * * 5 cd $HOME/fundconnect-ibkr-bot && .venv/bin/fundconnect-bot plan --strategy-profile bob1 --rebalance-day friday --refresh-data --sync-ibkr-holdings --data-dir data --out-dir plans --state-dir state >> logs/plan.log 2>&1
+15 9 * * 5 cd $HOME/fundconnect-ibkr-bot && .venv/bin/fundconnect-bot plan --strategy-profile bob1 --allocator-mode active_risk_hrp --rebalance-day friday --refresh-data --sync-ibkr-holdings --data-dir data --out-dir plans --state-dir state >> logs/plan.log 2>&1
 
 # 2. Fri/Mon/Tue 09:48 HKT: Execute HKEX rebalance + settled HKD->USD auto-FX on plan.hk_execution_session
 48 9 * * 1,2,5 cd $HOME/fundconnect-ibkr-bot && .venv/bin/fundconnect-bot execute --plan plans/latest_plan.json --market HK --live --auto-fx-rebalance --allow-fx-convert --enforce-session-date --state-dir state >> logs/execute-hk.log 2>&1

@@ -2,8 +2,8 @@
 EXTENDS Integers, FiniteSets, TLC
 
 \* ============================ var <-> code map ============================
-\* CONSTANTS (read from src/fundconnect_bot/config.py:220-266 & src/fundconnect_bot/cli.py:777-828)
-\*   Scenarios          - one-way USD->HKD cash/settlement scenarios (src/fundconnect_bot/cli.py:777-828, LESSONS.md R6)
+\* CONSTANTS (read from src/fundconnect_bot/config.py:220-266 & src/fundconnect_bot/cli.py:776-827)
+\*   Scenarios          - one-way USD->HKD cash/settlement scenarios (src/fundconnect_bot/cli.py:776-827, LESSONS.md R6)
 \*   RequireSettledHkd  - config.require_settled_hkd (TRUE)      (src/fundconnect_bot/config.py:258)
 \*   LotUnitCost        - per-lot worst-case buy outlay + fee    (src/fundconnect_bot/execution/policy.py:1130-1151)
 \*

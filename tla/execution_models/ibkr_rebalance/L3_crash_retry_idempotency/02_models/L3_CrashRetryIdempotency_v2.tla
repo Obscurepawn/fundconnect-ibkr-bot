@@ -2,20 +2,20 @@
 EXTENDS Integers, FiniteSets, TLC
 
 \* ============================ var <-> code map ============================
-\* CONSTANTS (read from src/fundconnect_bot/cli.py:777-828 & src/fundconnect_bot/execution/policy.py:1198-1247)
-\*   InitSellQty       - initial held SGOV.US shares (100)     (src/fundconnect_bot/cli.py:472)
+\* CONSTANTS (read from src/fundconnect_bot/cli.py:776-827 & src/fundconnect_bot/execution/policy.py:1198-1247)
+\*   InitSellQty       - initial held SGOV.US shares (100)     (src/fundconnect_bot/cli.py:471)
 \*   TargetBuyQty      - planned target buy shares (100)       (src/fundconnect_bot/execution/policy.py:646)
-\*   BootstrapFxUsd    - --bootstrap-fx-usd amount (30)        (src/fundconnect_bot/cli.py:800)
-\*   Run1ClientId      - initial --client-id (26)              (src/fundconnect_bot/cli.py:819)
-\*   Run2ClientIds     - retry --client-id domain ({26, 27})   (src/fundconnect_bot/cli.py:819)
-\*   FxConfigs         - {"NO_FX", "WITH_FX"} CLI mode         (src/fundconnect_bot/cli.py:806)
+\*   BootstrapFxUsd    - --bootstrap-fx-usd amount (30)        (src/fundconnect_bot/cli.py:799)
+\*   Run1ClientId      - initial --client-id (26)              (src/fundconnect_bot/cli.py:818)
+\*   Run2ClientIds     - retry --client-id domain ({26, 27})   (src/fundconnect_bot/cli.py:818)
+\*   FxConfigs         - {"NO_FX", "WITH_FX"} CLI mode         (src/fundconnect_bot/cli.py:805)
 \*
 \* VARIABLES
-\*   run_num           - CLI invocation number in {1, 2}       (src/fundconnect_bot/cli.py:634)
+\*   run_num           - CLI invocation number in {1, 2}       (src/fundconnect_bot/cli.py:633)
 \*                       DENOTES: Run 1 (initial) vs Run 2 (crash/operator retry)
 \*   step              - control point in execute_market_rebalance (src/fundconnect_bot/execution/policy.py:1321-1792)
 \*                       DENOTES: {"BUILD_BATCH","PHASE_A","AFTER_PHASE_A","FX_AND_CAP","PHASE_B","AFTER_PHASE_B","BETWEEN_RUNS","RUN2_DONE"}
-\*   run2_client_id    - clientId used by Run 2                (src/fundconnect_bot/cli.py:627, 819)
+\*   run2_client_id    - clientId used by Run 2                (src/fundconnect_bot/cli.py:626, 818)
 \*                       DENOTES: 26 (same clientId) or 27 (failover/manual cross-clientId)
 \*   fx_cfg            - whether --bootstrap-fx-usd + --allow-fx-convert active (src/fundconnect_bot/execution/policy.py:1399, 1478)
 \*                       DENOTES: immutable CLI FX configuration across retry
@@ -310,7 +310,7 @@ SavePhaseBAndFinishRun ==
     /\ step'           = IF run_num = 1 THEN "BETWEEN_RUNS" ELSE "RUN2_DONE"
     /\ UNCHANGED <<run_num, run2_client_id, fx_cfg, pos_sell, pos_buy, cash_avail, sell_orders, buy_orders, fx_orders, next_oid, batch_sell_qty, batch_buy_qty, capped_buy_qty, phase_b_intent, phase_a_status, phase_b_status, run1_scaled_buy, fx_converted_total>>
 
-\* ---- Step 7: Inter-run TWS venue events & CLI retry (src/fundconnect_bot/cli.py:597-650) ----
+\* ---- Step 7: Inter-run TWS venue events & CLI retry (src/fundconnect_bot/cli.py:596-649) ----
 
 InterRunTwsFillWorking ==
     \* Open Working order from Run 1 fills on TWS before Run 2 starts
@@ -349,7 +349,7 @@ InterRunTwsCancelWorking ==
     /\ UNCHANGED <<run_num, step, run2_client_id, fx_cfg, pos_sell, pos_buy, cash_avail, next_oid, disk_completed, batch_sell_qty, batch_buy_qty, capped_buy_qty, phase_b_intent, phase_a_status, phase_b_status, run1_scaled_buy, fx_converted_total>>
 
 StartRetryRun2 ==
-    \* Operator or systemd service invokes `fundconnect-bot execute --live` for Run 2 (src/fundconnect_bot/cli.py:634-645)
+    \* Operator or systemd service invokes `fundconnect-bot execute --live` for Run 2 (src/fundconnect_bot/cli.py:633-644)
     /\ step = "BETWEEN_RUNS"
     /\ run_num' = 2
     /\ step'    = "BUILD_BATCH"

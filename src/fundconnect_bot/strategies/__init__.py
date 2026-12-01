@@ -1,4 +1,4 @@
-"""Standalone weekly strategy engines (`hybrid-c` v1 and BoB #1 HRP-Strategic v2/v4)."""
+"""Standalone weekly strategy engines (`hybrid-c` v1 and BoB #1 v2/v4 with ActiveRisk-HRP / HRP-Strategic)."""
 
 from __future__ import annotations
 
@@ -19,11 +19,15 @@ from .hk_etf import compute_hk_etf_targets, compute_hk_etf_v2_targets
 from .portfolio_alloc import (
     AllocationDecision,
     AllocationState,
+    AllocatorMode,
     SleeveDayRecord,
     SleeveHistoryStore,
+    active_risk_hrp,
     bootstrap_sleeve_history_from_cache,
+    build_active_risk_lw_cov,
     compute_bob1_monthly_allocation,
     load_allocation_state,
+    parse_allocator_mode,
     save_allocation_state,
     update_or_bootstrap_sleeve_history,
 )
@@ -47,6 +51,7 @@ __all__ = [
     "V1_SLEEVE_NAMES",
     "AllocationDecision",
     "AllocationState",
+    "AllocatorMode",
     "LiveSleeveState",
     "PlanTarget",
     "SleeveDayRecord",
@@ -54,7 +59,9 @@ __all__ = [
     "UsMacroV4Config",
     "UsSqmV2Config",
     "WeeklyPlan",
+    "active_risk_hrp",
     "bootstrap_sleeve_history_from_cache",
+    "build_active_risk_lw_cov",
     "build_weekly_plan",
     "compute_bob1_monthly_allocation",
     "compute_hk_bluechip_targets",
@@ -69,6 +76,7 @@ __all__ = [
     "compute_us_sqm_v2_targets",
     "load_allocation_state",
     "load_weekly_plan",
+    "parse_allocator_mode",
     "save_allocation_state",
     "save_weekly_plan",
     "update_or_bootstrap_sleeve_history",

@@ -8,6 +8,6 @@ Type=oneshot
 WorkingDirectory=%h/fundconnect-ibkr-bot
 EnvironmentFile=-%h/fundconnect-ibkr-bot/.env
 EnvironmentFile=-%E/fundconnect-bot/env
-ExecStart=%h/fundconnect-ibkr-bot/.venv/bin/fundconnect-bot plan --strategy-profile bob1 --rebalance-day friday --refresh-data --sync-ibkr-holdings --data-dir data --out-dir plans --state-dir state
+ExecStart=%h/fundconnect-ibkr-bot/.venv/bin/fundconnect-bot plan --strategy-profile bob1 --allocator-mode active_risk_hrp --rebalance-day friday --refresh-data --sync-ibkr-holdings --data-dir data --out-dir plans --state-dir state
 StandardOutput=append:%h/fundconnect-ibkr-bot/logs/plan.log
 StandardError=append:%h/fundconnect-ibkr-bot/logs/plan.log

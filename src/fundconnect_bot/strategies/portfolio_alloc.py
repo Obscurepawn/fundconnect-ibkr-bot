@@ -1,15 +1,18 @@
-"""BoB #1 Monthly Causal HRP-Strategic Portfolio Allocator & Standalone Sleeve History Store.
+"""BoB #1 Monthly Causal Portfolio Allocator (`ActiveRisk-HRP`, `HRP-Strategic`, `MinVar-LW`) & Sleeve History Store.
 
-Implements Track 1 W2 (`HRP-Strategic`) and Track 1 W1 (`MinVar-LW`) purely with stdlib + NumPy
+Implements Blind-Lockbox-promoted F2 (`active_risk_hrp` / `CS1_ActiveRisk_HRP`, 3 DOF),
+Track 1 W2 (`hrp_strategic`), and Track 1 W1 (`minvar_lw`) purely with stdlib + NumPy
 (zero `scipy` or external TradeMaster dependencies):
 - 5-day overlapping cumulative returns to eliminate the 12-hour US/HK close-asynchronicity bias.
 - Exact analytical Ledoit & Wolf (2004) linear shrinkage covariance (`ledoit_wolf_cov`).
+- Invested-only Active-Risk Volatility scaling (`build_active_risk_lw_cov` / `active_risk_hrp`):
+  scales each sleeve's annualized volatility by `1 / max(1 - mean_slack_126d, 0.35)` while
+  preserving the 5d-overlap Ledoit-Wolf correlation matrix to eliminate the HRP cash-parking trap.
 - Exact Lopez de Prado (2016) Hierarchical Risk Parity (`solve_hrp`): single-linkage clustering,
   quasi-diagonalization, recursive inverse-variance bisection, and exact bounded simplex projection.
 - Long-only projected-gradient Ledoit-Wolf Minimum Variance (`solve_minvar_lw` / `minvar_lw`).
-- Excess defensive-slack recycling (`apply_excess_slack_recycling`, threshold 45%, strength 50%).
-- Rattray et al. (2020) asymmetric 126d negative-trend guard (`apply_rattray_negative_trend_damp`),
-  routing released weight to `shy_overflow` when all 4 sleeves have negative 126d return.
+- Legacy `hrp_strategic` overlays: excess defensive-slack recycling (`apply_excess_slack_recycling`)
+  and Rattray et al. (2020) asymmetric 126d negative-trend guard (`apply_rattray_negative_trend_damp`).
 - Monthly boundary trigger + 3% drift-band gating (`compute_bob1_monthly_allocation`).
 - Self-contained causal daily sleeve NAV & defensive-slack tracker (`SleeveHistoryStore` /
   `update_or_bootstrap_sleeve_history`) persisted in `state/bob1_sleeve_history.json` with
@@ -52,6 +55,33 @@ from .hk_bluechip import build_hk_bluechip_v2_evaluator
 from .hk_etf import build_hk_etf_v2_evaluator
 
 type FloatArray = NDArray[np.float64]
+AllocatorMode = Literal["active_risk_hrp", "hrp_strategic", "minvar_lw"]
+VALID_ALLOCATOR_MODES: tuple[AllocatorMode, ...] = (
+    "active_risk_hrp",
+    "hrp_strategic",
+    "minvar_lw",
+)
+DEFAULT_ACTIVE_VOL_FLOOR: float = 0.35
+
+
+def parse_allocator_mode(
+    raw: Any,
+    *,
+    default: AllocatorMode = "hrp_strategic",
+) -> AllocatorMode:
+    """Validate and narrow an allocator mode value to `AllocatorMode`."""
+    if raw is None:
+        return default
+    mode_str = str(raw).strip()
+    if mode_str == "active_risk_hrp":
+        return "active_risk_hrp"
+    if mode_str == "hrp_strategic":
+        return "hrp_strategic"
+    if mode_str == "minvar_lw":
+        return "minvar_lw"
+    raise ValueError(
+        f"Unsupported allocator_mode: {raw!r}; expected one of {VALID_ALLOCATOR_MODES}"
+    )
 
 SLEEVE_KEYS: tuple[str, ...] = ("us_macro", "us_sqm", "hk_etf", "hk_bluechip")
 SLEEVE_ALIASES: Mapping[str, str] = {
@@ -150,6 +180,46 @@ def build_annualized_lw_cov(
     corr = cov_raw / np.outer(vols_raw, vols_raw)
     vols = np.maximum(vols_raw, vol_floor)
     return np.asarray(corr * np.outer(vols, vols), dtype=np.float64)
+
+
+def build_active_risk_lw_cov(
+    daily_returns: FloatArray | Sequence[Sequence[float]],
+    daily_slacks: FloatArray | Sequence[Sequence[float]],
+    *,
+    lookback: int = 126,
+    overlap_k: int = 5,
+    vol_floor: float = 0.05,
+    active_vol_floor: float = DEFAULT_ACTIVE_VOL_FLOOR,
+) -> FloatArray:
+    """Build annualized Ledoit-Wolf covariance with Invested-Only Active-Risk Volatility scaling.
+
+    Each sleeve's annualized Ledoit-Wolf volatility `sigma_i` (already floored at `vol_floor`) is
+    scaled by `1 / max(1 - mean_slack_i, active_vol_floor)` over the trailing `lookback` sessions
+    while preserving the 5d-overlap Ledoit-Wolf correlation matrix. This eliminates the HRP
+    low-volatility cash-parking trap at its mathematical root without post-hoc turnover overlays.
+    """
+    if not (0.0 < active_vol_floor <= 1.0):
+        raise ValueError(f"active_vol_floor must lie in (0, 1], got {active_vol_floor}")
+    cov = build_annualized_lw_cov(
+        daily_returns,
+        lookback=lookback,
+        overlap_k=overlap_k,
+        vol_floor=vol_floor,
+    )
+    p = int(cov.shape[0])
+    s_mat = np.asarray(daily_slacks, dtype=np.float64)
+    if s_mat.ndim != 2 or int(s_mat.shape[1]) != p:
+        raise ValueError(f"Expected 2D daily_slacks with {p} columns, got shape {s_mat.shape}")
+    if int(s_mat.shape[0]) == 0:
+        mean_slack = np.zeros(p, dtype=np.float64)
+    else:
+        win_s = s_mat[-lookback:] if int(s_mat.shape[0]) > lookback else s_mat
+        mean_slack = np.clip(np.mean(win_s, axis=0), 0.0, 1.0)
+    vols = np.sqrt(np.maximum(np.diag(cov), 1e-10))
+    corr = cov / np.outer(vols, vols)
+    invested_frac = np.maximum(1.0 - mean_slack, float(active_vol_floor))
+    active_vols = vols / invested_frac
+    return np.asarray(corr * np.outer(active_vols, active_vols), dtype=np.float64)
 
 
 def project_bounded_simplex(
@@ -304,6 +374,29 @@ def minvar_lw(
     return solve_minvar_lw(cov, min_w=min_w, max_w=max_w)
 
 
+def active_risk_hrp(
+    daily_returns: FloatArray | Sequence[Sequence[float]],
+    daily_slacks: FloatArray | Sequence[Sequence[float]],
+    *,
+    lookback: int = 126,
+    overlap_k: int = 5,
+    min_w: float = 0.05,
+    max_w: float = 0.60,
+    vol_floor: float = 0.05,
+    active_vol_floor: float = DEFAULT_ACTIVE_VOL_FLOOR,
+) -> FloatArray:
+    """End-to-end F2 (`CS1_ActiveRisk_HRP`, 3 DOF) target weights from daily returns & slacks."""
+    cov_active = build_active_risk_lw_cov(
+        daily_returns,
+        daily_slacks,
+        lookback=lookback,
+        overlap_k=overlap_k,
+        vol_floor=vol_floor,
+        active_vol_floor=active_vol_floor,
+    )
+    return solve_hrp(cov_active, min_w=min_w, max_w=max_w)
+
+
 def apply_excess_slack_recycling(
     weights: FloatArray | Sequence[float],
     slack_5d: FloatArray | Sequence[float],
@@ -408,7 +501,7 @@ class AllocationState:
     last_eval_month: str | None = None
     last_eval_asof: str | None = None
     last_rebalance_asof: str | None = None
-    allocator_mode: Literal["hrp_strategic", "minvar_lw"] = "hrp_strategic"
+    allocator_mode: AllocatorMode = "hrp_strategic"
     prior_state: dict[str, Any] | None = None
 
     def to_shallow_dict(self) -> dict[str, Any]:
@@ -451,10 +544,7 @@ class AllocationState:
             for k in SLEEVE_KEYS
         }
         shy_dec = Decimal(str(raw.get("shy_overflow_weight", "0.00000000"))).quantize(_WEIGHT_QUANT)
-        mode_raw = str(raw.get("allocator_mode", "hrp_strategic"))
-        mode: Literal["hrp_strategic", "minvar_lw"] = (
-            "minvar_lw" if mode_raw == "minvar_lw" else "hrp_strategic"
-        )
+        mode = parse_allocator_mode(raw.get("allocator_mode"), default="hrp_strategic")
         raw_prior = raw.get("prior_state")
         prior_clean: dict[str, Any] | None = None
         if isinstance(raw_prior, Mapping):
@@ -721,12 +811,13 @@ def compute_bob1_monthly_allocation(
     prev_allocation_state: AllocationState | Mapping[str, Any] | None = None,
     *,
     current_portfolio_sleeve_weights: Mapping[str, float] | None = None,
-    mode: Literal["hrp_strategic", "minvar_lw"] = "hrp_strategic",
+    mode: AllocatorMode = "hrp_strategic",
     lookback: int = 126,
     overlap_k: int = 5,
     min_w: float = 0.05,
     max_w: float = 0.60,
     vol_floor: float = 0.05,
+    active_vol_floor: float = DEFAULT_ACTIVE_VOL_FLOOR,
     warmup: int = 25,
     slack_window: int = 5,
     excess_slack_thresh: float = 0.45,
@@ -739,10 +830,21 @@ def compute_bob1_monthly_allocation(
 ) -> AllocationDecision:
     """Compute BoB #1 monthly causal portfolio sleeve allocation strictly using data `<= asof_date`.
 
+    Supports three causal allocator modes:
+    - `active_risk_hrp` (F2 / `CS1_ActiveRisk_HRP`, 3 DOF): 5d-overlap Ledoit-Wolf covariance with
+      invested-only active-risk volatility scaling (`1 / max(1 - mean_slack_126d, active_vol_floor)`)
+      and pure Lopez de Prado HRP `[min_w, max_w]` with zero Rattray/slack overlays (`shy_overflow=0`).
+    - `hrp_strategic`: Legacy Track 1 W2 HRP with excess slack recycling and Rattray 126d trend guard.
+    - `minvar_lw`: Legacy Track 1 W1 Ledoit-Wolf Minimum Variance.
+
     Triggers re-evaluation on monthly boundaries (`asof_date.strftime("%Y-%m") != prev_eval_month`)
     or on first initialization (`prev_allocation_state is None`), and applies the `3%` drift band
     (`max(|w_target - w_current|) >= drift_band`) before switching live sleeve weights.
     """
+    mode = parse_allocator_mode(mode)
+    if not (0.0 < active_vol_floor <= 1.0):
+        raise ValueError(f"active_vol_floor must lie in (0, 1], got {active_vol_floor}")
+
     prev_state: AllocationState | None
     if prev_allocation_state is None:
         prev_state = None
@@ -795,6 +897,9 @@ def compute_bob1_monthly_allocation(
     slack_5d_diag: dict[str, float] = {}
     cum_ret_126d_diag: dict[str, float] = {}
     ann_vols_diag: dict[str, float] = {}
+    raw_ann_vols_diag: dict[str, float] = {}
+    mean_slack_126d_diag: dict[str, float] = {}
+    invested_frac_126d_diag: dict[str, float] = {}
 
     if n_return_obs < warmup:
         used_warmup = True
@@ -810,7 +915,38 @@ def compute_bob1_monthly_allocation(
         vols_diag = np.sqrt(np.maximum(np.diag(cov), 1e-12))
         ann_vols_diag = {k: round(float(vols_diag[i]), 6) for i, k in enumerate(SLEEVE_KEYS)}
 
-        if mode == "minvar_lw":
+        if mode == "active_risk_hrp":
+            raw_ann_vols_diag = dict(ann_vols_diag)
+            win_s = slacks_all[-lookback:] if slacks_all.shape[0] > lookback else slacks_all
+            mean_sl = (
+                np.clip(np.mean(win_s, axis=0), 0.0, 1.0)
+                if win_s.shape[0] > 0
+                else np.zeros(len(SLEEVE_KEYS), dtype=np.float64)
+            )
+            inv_frac = np.maximum(1.0 - mean_sl, float(active_vol_floor))
+            mean_slack_126d_diag = {
+                k: round(float(mean_sl[i]), 6) for i, k in enumerate(SLEEVE_KEYS)
+            }
+            invested_frac_126d_diag = {
+                k: round(float(inv_frac[i]), 6) for i, k in enumerate(SLEEVE_KEYS)
+            }
+            cov_active = build_active_risk_lw_cov(
+                effective_rets,
+                slacks_all,
+                lookback=lookback,
+                overlap_k=overlap_k,
+                vol_floor=vol_floor,
+                active_vol_floor=active_vol_floor,
+            )
+            act_vols_diag = np.sqrt(np.maximum(np.diag(cov_active), 1e-12))
+            ann_vols_diag = {
+                k: round(float(act_vols_diag[i]), 6) for i, k in enumerate(SLEEVE_KEYS)
+            }
+            w_base = solve_hrp(cov_active, min_w=min_w, max_w=max_w)
+            base_weights_diag = {k: round(float(w_base[i]), 6) for i, k in enumerate(SLEEVE_KEYS)}
+            w_target = w_base
+            shy_target = 0.0
+        elif mode == "minvar_lw":
             w_base = solve_minvar_lw(cov, min_w=min_w, max_w=max_w)
             base_weights_diag = {k: round(float(w_base[i]), 6) for i, k in enumerate(SLEEVE_KEYS)}
             w_target = w_base
@@ -897,6 +1033,17 @@ def compute_bob1_monthly_allocation(
             else None
         )
 
+    extra_active_diag: dict[str, Any] = (
+        {
+            "active_vol_floor": float(active_vol_floor),
+            "raw_ann_vols": raw_ann_vols_diag,
+            "mean_slack_126d": mean_slack_126d_diag,
+            "invested_frac_126d": invested_frac_126d_diag,
+        }
+        if mode == "active_risk_hrp"
+        else {}
+    )
+
     if prev_state is not None and not drift_triggered:
         updated_state = AllocationState(
             current_weights=dict(prev_state.current_weights),
@@ -930,6 +1077,7 @@ def compute_bob1_monthly_allocation(
                 "after_slack_weights": after_slack_diag,
                 "slack_5d": slack_5d_diag,
                 "cum_ret_126d": cum_ret_126d_diag,
+                **extra_active_diag,
                 "history_sessions": n_sessions,
                 "history_return_obs": n_return_obs,
             },
@@ -965,6 +1113,7 @@ def compute_bob1_monthly_allocation(
             "after_slack_weights": after_slack_diag,
             "slack_5d": slack_5d_diag,
             "cum_ret_126d": cum_ret_126d_diag,
+            **extra_active_diag,
             "history_sessions": n_sessions,
             "history_return_obs": n_return_obs,
         },
@@ -1500,24 +1649,30 @@ def update_or_bootstrap_sleeve_history(
 
 __all__ = [
     "ALLOC_STATE_SCHEMA_ID",
+    "DEFAULT_ACTIVE_VOL_FLOOR",
     "DEFAULT_WARMUP_PRIOR",
     "HISTORY_SCHEMA_ID",
     "SLEEVE_ALIASES",
     "SLEEVE_KEYS",
     "SLEEVE_ONEWAY_COST",
+    "VALID_ALLOCATOR_MODES",
     "AllocationDecision",
     "AllocationState",
+    "AllocatorMode",
     "SleeveDayRecord",
     "SleeveHistoryStore",
+    "active_risk_hrp",
     "apply_excess_slack_recycling",
     "apply_rattray_negative_trend_damp",
     "bootstrap_sleeve_history_from_cache",
+    "build_active_risk_lw_cov",
     "build_annualized_lw_cov",
     "compute_bob1_monthly_allocation",
     "ledoit_wolf_cov",
     "load_allocation_state",
     "minvar_lw",
     "overlap_k_returns",
+    "parse_allocator_mode",
     "project_bounded_simplex",
     "save_allocation_state",
     "solve_hrp",
