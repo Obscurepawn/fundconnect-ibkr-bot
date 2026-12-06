@@ -1225,8 +1225,8 @@ def _simulate_single_market_sleeve(
                 tgt_dec, _ = eval_fn(d, actual_w, is_cold)
                 pending_targets = {s: float(w) for s, w in tgt_dec.items() if w > 0}
                 is_cold = False
-            except ValueError:
-                pass
+            except ValueError as exc:
+                raise ValueError(f"Sleeve replay evaluation failed on {d.isoformat()}: {exc}") from exc
 
     last_d = sessions[-1]
     final_weights = {s: round(v / nav, 8) for s, v in sorted(pos_val.items()) if nav > 0.0 and v > 0.0}

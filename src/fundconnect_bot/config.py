@@ -16,7 +16,7 @@ US_DEFENSIVE_SYMBOL = "SHY.US"
 HK_DEFENSIVE_SYMBOL = "3053.HK"
 BOOTSTRAP_SOURCE_SYMBOL = "SGOV.US"
 
-# ---------------- US Universes ----------------
+# ---------------- US Universes (D10: v4 skips KWEB/ASHR when china_cap<=0; see US_MACRO_V4_ACTIVE_ETFS) ----------------
 US_MACRO_ETFS: tuple[str, ...] = (
     "QQQ.US",
     "SPY.US",
@@ -26,8 +26,8 @@ US_MACRO_ETFS: tuple[str, ...] = (
     "TLT.US",
     "SHY.US",
     "IBIT.US",
-    "KWEB.US",
-    "ASHR.US",
+    "KWEB.US",  # Legacy v1 / opt-in v4 only when china_cap > 0.0
+    "ASHR.US",  # Legacy v1 / opt-in v4 only when china_cap > 0.0
 )
 
 US_SECTOR_GROUPS: Mapping[str, tuple[str, ...]] = {
@@ -341,3 +341,21 @@ class SleeveCadences:
             hk_etf_weeks=1,
             hk_bluechip_weeks=1,
         )
+
+
+# Active default `us_macro_v4` ETF universe when `china_cap <= 0.0` (D10: excludes dead China ETFs
+# `KWEB.US` and `ASHR.US` while keeping `US_MACRO_ETFS` and `ALL_US_SYMBOLS` backward-compatible
+# for legacy `v1`, `refresh_us_indexone_data`, `fake_tws_server.py`, and existing callers).
+US_MACRO_V4_ACTIVE_ETFS: tuple[str, ...] = (
+    "QQQ.US",
+    "SPY.US",
+    "SCHD.US",
+    "GLD.US",
+    "IEF.US",
+    "TLT.US",
+    "SHY.US",
+    "IBIT.US",
+)
+
+# Opt-in semiconductor core-split ETFs for `UsMacroV4Config.with_smh_core_split(...)`.
+US_MACRO_V4_OPTIONAL_ETFS: tuple[str, ...] = ("SMH.US", "SOXX.US")

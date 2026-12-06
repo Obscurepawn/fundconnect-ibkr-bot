@@ -13,6 +13,10 @@ from ..config import HK_TZ, NY_TZ
 
 type MarketCode = Literal["US", "HK"]
 
+# Conservative reporting lag applied when vendor SEC rows report zero/negative lag
+# (`filingDate <= report_date`, or `acceptedDate` NY date `<= report_date` without a later filingDate).
+UNVERIFIED_SEC_LAG_DAYS = 60
+
 
 @lru_cache(maxsize=4)
 def get_exchange_calendar(market: MarketCode) -> Any:
@@ -160,6 +164,12 @@ def week_end_sessions(sessions: Sequence[date], next_session: date) -> frozenset
     )
 
 
+def _next_xnys_open_utc(cal: Any, day: date) -> datetime:
+    """Return the first XNYS regular session open strictly after `day` in UTC."""
+    next_sess = cal.date_to_session(day + timedelta(days=1), direction="next")
+    return cal.session_open(next_sess).to_pydatetime().astimezone(UTC)  # type: ignore[no-any-return]
+
+
 def parse_sec_available_utc(
     row: Mapping[str, Any],
 ) -> tuple[datetime, date, datetime | None]:
@@ -167,6 +177,9 @@ def parse_sec_available_utc(
 
     Interprets bare timestamps in `America/New_York` and takes `max(ny_to_utc, bare_utc)`
     so after-close 16:05 ET filings are never treated as visible before 16:00 ET close.
+    Clamps unverified zero/negative-lag vendor rows (`filingDate <= report_date`, or
+    `acceptedDate` NY date `<= report_date` with no later `filingDate`) to at least the
+    next XNYS open strictly after `report_date + timedelta(days=UNVERIFIED_SEC_LAG_DAYS)`.
     """
     cal = get_exchange_calendar("US")
     filing_raw = row.get("filingDate")
@@ -177,10 +190,8 @@ def parse_sec_available_utc(
 
     if filing_raw is not None and str(filing_raw).strip() != "":
         filing_day = date.fromisoformat(str(filing_raw)[:10])
-        next_sess = cal.date_to_session(filing_day + timedelta(days=1), direction="next")
-        filing_next_open = cal.session_open(next_sess).to_pydatetime().astimezone(UTC)
         if accepted_raw is None or str(accepted_raw).strip() == "":
-            candidates.append(filing_next_open)
+            candidates.append(_next_xnys_open_utc(cal, filing_day))
 
     if accepted_raw is not None and str(accepted_raw).strip() != "":
         txt = str(accepted_raw).strip().replace(" ", "T")
@@ -193,10 +204,16 @@ def parse_sec_available_utc(
             accepted_utc = parsed.astimezone(UTC)
         candidates.append(accepted_utc)
         if filing_day is not None and filing_day > accepted_utc.astimezone(NY_TZ).date():
-            next_sess = cal.date_to_session(filing_day + timedelta(days=1), direction="next")
-            candidates.append(cal.session_open(next_sess).to_pydatetime().astimezone(UTC))
+            candidates.append(_next_xnys_open_utc(cal, filing_day))
 
     if not candidates:
         raise ValueError(f"Missing SEC publication timestamps for {row.get('mapped_symbol')}")
     report_date = date.fromisoformat(str(row["date"])[:10])
+    accepted_ny_day = accepted_utc.astimezone(NY_TZ).date() if accepted_utc is not None else None
+    if (filing_day is not None and filing_day <= report_date) or (
+        filing_day is None and accepted_ny_day is not None and accepted_ny_day <= report_date
+    ):
+        candidates.append(
+            _next_xnys_open_utc(cal, report_date + timedelta(days=UNVERIFIED_SEC_LAG_DAYS))
+        )
     return max(candidates), report_date, accepted_utc

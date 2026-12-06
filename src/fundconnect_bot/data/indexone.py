@@ -4,8 +4,10 @@ from __future__ import annotations
 
 import hashlib
 import json
+import logging
 import os
 import time
+import warnings
 from collections import defaultdict
 from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
@@ -24,6 +26,12 @@ from ..config import ALL_HK_SYMBOLS, ALL_US_SYMBOLS, US_EQUITY_STOCKS
 
 INDEXONE_BASE_URL = "https://api.indexone.io"
 PRICE_UNIT = Decimal("0.00000001")
+US_FUNDAMENTALS_BATCH_SIZE = 4
+US_FUNDAMENTALS_SPLIT_ROW_THRESHOLD = 500
+US_FUNDAMENTALS_STALE_DAYS = 180
+US_FUNDAMENTALS_RETRY_AGE_DAYS = 150
+_VALID_QUARTER_PERIODS = frozenset({"Q1", "Q2", "Q3", "Q4"})
+_LOGGER = logging.getLogger(__name__)
 
 US_REFERENCE_FIELDS: tuple[str, ...] = (
     "id",
@@ -241,6 +249,189 @@ def _resolve_us_mapping(
     return mapped
 
 
+@dataclass(frozen=True)
+class FundamentalFreshness:
+    """Point-in-time freshness summary for one equity's quarterly fundamentals."""
+
+    symbol: str
+    row_count: int
+    latest_report_date: date | None
+    fiscal_year: str | None
+    period: str | None
+    filing_date: date | None
+    age_days: int | None
+    is_stale: bool
+
+
+def summarize_us_fundamentals_freshness(
+    rows: Sequence[Mapping[str, Any]],
+    *,
+    symbols: Sequence[str] = US_EQUITY_STOCKS,
+    asof_date: date,
+    max_age_days: int = US_FUNDAMENTALS_STALE_DAYS,
+) -> dict[str, FundamentalFreshness]:
+    """Compute per-symbol latest quarterly report date and staleness as of `asof_date`.
+
+    Only valid quarterly rows (`Q1`..`Q4`, non-empty `cik`, `report_date <= asof_date`)
+    whose `filingDate` (when present) is `<= asof_date` contribute to freshness.
+    """
+    if max_age_days < 0:
+        raise ValueError(f"max_age_days must be >= 0, got {max_age_days}")
+    by_sym: dict[str, list[tuple[date, date | None, str, str]]] = defaultdict(list)
+    for r in rows:
+        sym = str(r.get("mapped_symbol") or r.get("symbol") or "")
+        if not sym:
+            continue
+        period = str(r.get("period") or "").upper()
+        cik = str(r.get("cik") or "").strip()
+        if period not in _VALID_QUARTER_PERIODS or not cik:
+            continue
+        rep_d = date.fromisoformat(str(r["date"])[:10])
+        if rep_d > asof_date:
+            continue
+        filing_raw = r.get("filingDate")
+        filing_d: date | None = None
+        if filing_raw is not None and str(filing_raw).strip() != "":
+            filing_d = date.fromisoformat(str(filing_raw)[:10])
+            if filing_d > asof_date:
+                continue
+        by_sym[sym].append((rep_d, filing_d, str(r.get("fiscalYear") or ""), period))
+
+    summary: dict[str, FundamentalFreshness] = {}
+    for sym in symbols:
+        entries = by_sym.get(sym, [])
+        if not entries:
+            summary[sym] = FundamentalFreshness(
+                symbol=sym,
+                row_count=0,
+                latest_report_date=None,
+                fiscal_year=None,
+                period=None,
+                filing_date=None,
+                age_days=None,
+                is_stale=True,
+            )
+            continue
+        latest_rep, latest_filing, fy, period = max(
+            entries, key=lambda e: (e[0], e[1] or date.min, e[2], e[3])
+        )
+        age = (asof_date - latest_rep).days
+        summary[sym] = FundamentalFreshness(
+            symbol=sym,
+            row_count=len(entries),
+            latest_report_date=latest_rep,
+            fiscal_year=fy,
+            period=period,
+            filing_date=latest_filing,
+            age_days=age,
+            is_stale=age > max_age_days,
+        )
+    return summary
+
+
+def _write_parquet_atomic(table: pa.Table, path: Path) -> None:
+    tmp_path = path.with_name(f".{path.name}.tmp.{os.getpid()}")
+    try:
+        pq.write_table(table, tmp_path, compression="zstd")
+        os.replace(tmp_path, path)
+    except BaseException:
+        if tmp_path.exists():
+            tmp_path.unlink()
+        raise
+
+
+def _fundamental_dedup_key(row: Mapping[str, Any]) -> tuple[str, str, str, str, str, str]:
+    return (
+        str(row["mapped_symbol"]),
+        str(row["date"])[:10],
+        str(row.get("fiscalYear") or ""),
+        str(row.get("period") or ""),
+        str(row.get("filingDate") or ""),
+        str(row.get("acceptedDate") or ""),
+    )
+
+
+def _fundamental_sort_key(row: Mapping[str, Any]) -> tuple[str, str, str, str, str, str]:
+    return (
+        str(row["mapped_symbol"]),
+        str(row["date"])[:10],
+        str(row.get("filingDate") or ""),
+        str(row.get("acceptedDate") or ""),
+        str(row.get("fiscalYear") or ""),
+        str(row.get("period") or ""),
+    )
+
+
+def _fetch_us_fundamentals_batch(
+    idx_client: IndexOneClient,
+    batch: Sequence[str],
+    qid_to_sym: Mapping[str, str],
+    *,
+    fundamental_start: date,
+    end_date: date,
+    fetched_individually: set[str],
+) -> list[dict[str, Any]]:
+    """Fetch quarterly fundamentals without server-side `lte`, applying local causal filtering.
+
+    Automatically halves multi-symbol batches if a response hits `US_FUNDAMENTALS_SPLIT_ROW_THRESHOLD`
+    or silently omits any requested quote id.
+    """
+    if len(batch) == 1:
+        fetched_individually.add(batch[0])
+    raw_rows = idx_client.execute(
+        "i1_core_fundamentals",
+        params={
+            "storage_type": "quarterly",
+            "filters": [
+                {"field": "id", "operator": "in", "value": list(batch)},
+                {"field": "date", "operator": "gte", "value": fundamental_start.isoformat()},
+            ],
+        },
+        fields=US_FUNDAMENTAL_FIELDS,
+    )
+    seen_qids = {str(r["id"]) for r in raw_rows}
+    missing_qids = [qid for qid in batch if qid not in seen_qids]
+    hit_row_cap = len(raw_rows) >= US_FUNDAMENTALS_SPLIT_ROW_THRESHOLD
+    if len(batch) > 1 and (hit_row_cap or missing_qids):
+        mid = len(batch) // 2
+        return [
+            *_fetch_us_fundamentals_batch(
+                idx_client,
+                batch[:mid],
+                qid_to_sym,
+                fundamental_start=fundamental_start,
+                end_date=end_date,
+                fetched_individually=fetched_individually,
+            ),
+            *_fetch_us_fundamentals_batch(
+                idx_client,
+                batch[mid:],
+                qid_to_sym,
+                fundamental_start=fundamental_start,
+                end_date=end_date,
+                fetched_individually=fetched_individually,
+            ),
+        ]
+    if len(batch) == 1 and hit_row_cap:
+        _LOGGER.warning(
+            "IndexOne i1_core_fundamentals single-symbol response for %s returned %d rows "
+            "(>= split threshold %d)",
+            qid_to_sym.get(batch[0], batch[0]),
+            len(raw_rows),
+            US_FUNDAMENTALS_SPLIT_ROW_THRESHOLD,
+        )
+    filtered: list[dict[str, Any]] = []
+    for r in raw_rows:
+        qid = str(r["id"])
+        if qid not in qid_to_sym:
+            raise ValueError(f"Unexpected IndexOne quote id in fundamentals response: {qid}")
+        rep_d = date.fromisoformat(str(r["date"])[:10])
+        if rep_d < fundamental_start or rep_d > end_date:
+            continue
+        filtered.append({**r, "mapped_symbol": qid_to_sym[qid]})
+    return filtered
+
+
 def refresh_us_indexone_data(
     data_dir: Path,
     *,
@@ -248,8 +439,24 @@ def refresh_us_indexone_data(
     history_start: date = date(2023, 1, 1),
     fundamental_start: date = date(2022, 1, 1),
     client: IndexOneClient | None = None,
+    fundamentals_batch_size: int = US_FUNDAMENTALS_BATCH_SIZE,
+    max_fundamental_age_days: int = US_FUNDAMENTALS_STALE_DAYS,
+    strict_freshness: bool = False,
 ) -> UsMarketDataset:
-    """Pull live US EOD + SEC fundamentals via IndexOne and persist prepared Parquet tables."""
+    """Pull live US EOD + SEC fundamentals via IndexOne and persist prepared Parquet tables.
+
+    Fundamentals are queried in small batches (default 4) without a server-side `lte` filter
+    and filtered locally to `fundamental_start <= report_date <= end_date` to guard against
+    upstream upper-bound filter quirks or batch truncation. Any truncated batch splits down
+    to single-symbol fetches, stale symbols (`age > 150d`) are retried individually, missing
+    symbols fail explicitly, and persistent staleness (`age > max_fundamental_age_days`) emits
+    a `RuntimeWarning` (or raises `RuntimeError` when `strict_freshness=True`).
+    """
+    if fundamentals_batch_size < 1:
+        raise ValueError(f"fundamentals_batch_size must be >= 1, got {fundamentals_batch_size}")
+    if max_fundamental_age_days < 0:
+        raise ValueError(f"max_fundamental_age_days must be >= 0, got {max_fundamental_age_days}")
+
     idx_client = client or IndexOneClient.from_env()
     ref_rows = idx_client.execute(
         "core_securities_reference",
@@ -282,31 +489,83 @@ def refresh_us_indexone_data(
         for r in rows:
             eod_rows.append({**r, "symbol": qid_to_sym[str(r["id"])]})
 
-    fin_rows: list[dict[str, Any]] = []
+    fin_by_key: dict[tuple[str, str, str, str, str, str], dict[str, Any]] = {}
+    fetched_individually: set[str] = set()
     eq_qids = [sym_to_qid[s] for s in US_EQUITY_STOCKS]
-    for idx in range(0, len(eq_qids), 12):
-        batch = eq_qids[idx : idx + 12]
-        rows = idx_client.execute(
-            "i1_core_fundamentals",
-            params={
-                "storage_type": "quarterly",
-                "filters": [
-                    {"field": "id", "operator": "in", "value": batch},
-                    {"field": "date", "operator": "gte", "value": fundamental_start.isoformat()},
-                    {"field": "date", "operator": "lte", "value": end_date.isoformat()},
-                ],
-            },
-            fields=US_FUNDAMENTAL_FIELDS,
+    for idx in range(0, len(eq_qids), fundamentals_batch_size):
+        batch = eq_qids[idx : idx + fundamentals_batch_size]
+        for row in _fetch_us_fundamentals_batch(
+            idx_client,
+            batch,
+            qid_to_sym,
+            fundamental_start=fundamental_start,
+            end_date=end_date,
+            fetched_individually=fetched_individually,
+        ):
+            fin_by_key[_fundamental_dedup_key(row)] = row
+
+    # Retry individually any symbol appearing stale after batched queries (guards against tail truncation)
+    retry_age_days = min(US_FUNDAMENTALS_RETRY_AGE_DAYS, max_fundamental_age_days)
+    initial_freshness = summarize_us_fundamentals_freshness(
+        list(fin_by_key.values()),
+        symbols=US_EQUITY_STOCKS,
+        asof_date=end_date,
+        max_age_days=retry_age_days,
+    )
+    for sym, info in initial_freshness.items():
+        qid = sym_to_qid[sym]
+        if info.is_stale and qid not in fetched_individually:
+            for row in _fetch_us_fundamentals_batch(
+                idx_client,
+                [qid],
+                qid_to_sym,
+                fundamental_start=fundamental_start,
+                end_date=end_date,
+                fetched_individually=fetched_individually,
+            ):
+                fin_by_key[_fundamental_dedup_key(row)] = row
+
+    fin_rows = sorted(fin_by_key.values(), key=_fundamental_sort_key)
+    covered_syms = {str(r["mapped_symbol"]) for r in fin_rows}
+    missing_syms = [s for s in US_EQUITY_STOCKS if s not in covered_syms]
+    if missing_syms:
+        raise RuntimeError(
+            "IndexOne i1_core_fundamentals returned no rows in "
+            f"{fundamental_start.isoformat()}..{end_date.isoformat()} for {missing_syms}"
         )
-        for r in rows:
-            fin_rows.append({**r, "mapped_symbol": qid_to_sym[str(r["id"])]})
+
+    final_freshness = summarize_us_fundamentals_freshness(
+        fin_rows,
+        symbols=US_EQUITY_STOCKS,
+        asof_date=end_date,
+        max_age_days=max_fundamental_age_days,
+    )
+    stale_items = [info for info in final_freshness.values() if info.is_stale]
+    if stale_items:
+        details = ", ".join(
+            (
+                f"{it.symbol}@{it.latest_report_date.isoformat()}"
+                f"(FY{it.fiscal_year}{it.period},age={it.age_days}d)"
+                if it.latest_report_date is not None
+                else f"{it.symbol}@none"
+            )
+            for it in stale_items
+        )
+        msg = (
+            f"Stale US quarterly fundamentals as of {end_date.isoformat()} "
+            f"(>{max_fundamental_age_days}d, count={len(stale_items)}): {details}"
+        )
+        if strict_freshness:
+            raise RuntimeError(msg)
+        _LOGGER.warning("%s", msg)
+        warnings.warn(msg, RuntimeWarning, stacklevel=2)
 
     out_dir = data_dir / "us"
     out_dir.mkdir(parents=True, exist_ok=True)
     eod_path = out_dir / "us_eod.parquet"
     fin_path = out_dir / "us_fundamentals.parquet"
-    pq.write_table(pa.Table.from_pylist(eod_rows), eod_path, compression="zstd")
-    pq.write_table(pa.Table.from_pylist(fin_rows), fin_path, compression="zstd")
+    _write_parquet_atomic(pa.Table.from_pylist(eod_rows), eod_path)
+    _write_parquet_atomic(pa.Table.from_pylist(fin_rows), fin_path)
     return load_us_dataset_from_cache(out_dir, max_date=end_date)
 
 

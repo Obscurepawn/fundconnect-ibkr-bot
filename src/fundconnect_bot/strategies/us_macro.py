@@ -11,7 +11,7 @@ from datetime import UTC, date, datetime, timedelta
 from decimal import ROUND_DOWN, Decimal
 from typing import Any, Literal
 
-from ..config import US_MACRO_ETFS
+from ..config import US_MACRO_ETFS, US_MACRO_V4_ACTIVE_ETFS
 from ..data.calendars import next_market_session, us_close_and_cutoff, week_end_sessions
 from ..data.indexone import UsBarRecord
 
@@ -19,6 +19,12 @@ WEIGHT_QUANT = Decimal("0.00000001")
 INVESTED_BUDGET = Decimal("0.97500000")
 CORE_SLEEVES: tuple[str, ...] = ("QQQ.US", "SCHD.US", "GLD.US", "IEF.US")
 CHINA_CANDIDATES: tuple[str, ...] = ("KWEB.US", "ASHR.US")
+EQ_CORR_PEERS: tuple[str, ...] = ("QQQ.US", "SCHD.US")
+EQ_CORR_MIN_OBS = 30
+EQ_CORR_CLIP_LOW = 0.35
+EQ_CORR_CLIP_HIGH = 0.98
+EQ_CORR_FALLBACK_QQQ = 0.85
+EQ_CORR_FALLBACK_SCHD = 0.65
 CRYPTO_PUB_LAG = timedelta(minutes=15)
 
 
@@ -402,8 +408,44 @@ class UsMacroV4Config:
     min_l1_turnover: float = 0.0
     staggered_2w: bool = True
 
+    # 8. Opt-In Semiconductor Core-Split Pillar (D8-safe; disabled by default: b_smh=0.0)
+    b_smh: float = 0.0
+    semi_symbol: str = "SMH.US"
+    semi_vol_cap: float = 1.0
+    eq_corr_window: int = 126
+
+    def __post_init__(self) -> None:
+        if self.b_smh < 0.0:
+            raise ValueError(f"b_smh must be >= 0.0, got {self.b_smh}")
+        if self.b_smh > 0.0:
+            if not self.semi_symbol:
+                raise ValueError("semi_symbol must be non-empty when b_smh > 0")
+            if self.semi_symbol in CORE_SLEEVES:
+                raise ValueError(
+                    f"semi_symbol {self.semi_symbol!r} duplicates a core sleeve in {CORE_SLEEVES}"
+                )
+            if self.semi_vol_cap < self.vol_floor:
+                raise ValueError(
+                    f"semi_vol_cap ({self.semi_vol_cap}) must be >= vol_floor ({self.vol_floor})"
+                )
+        if self.eq_corr_window < 1:
+            raise ValueError(f"eq_corr_window must be >= 1, got {self.eq_corr_window}")
+
+    @classmethod
+    def with_smh_core_split(cls, semi_symbol: str = "SMH.US") -> UsMacroV4Config:
+        """Preset splitting the 1.05 growth risk budget into QQQ (0.65) + semi ETF (0.40)."""
+        return cls(b_qqq=0.65, b_smh=0.40, semi_symbol=semi_symbol)
+
 
 _DEFAULT_V4_CONFIG = UsMacroV4Config()
+
+
+def _v4_eval_symbols(cfg: UsMacroV4Config) -> tuple[str, ...]:
+    """Ordered universe evaluated by `us_macro_v4` (skips dead China ETFs when `china_cap <= 0`)."""
+    base = US_MACRO_ETFS if cfg.china_cap > 0.0 else US_MACRO_V4_ACTIVE_ETFS
+    if cfg.b_smh > 0.0 and cfg.semi_symbol and cfg.semi_symbol not in base:
+        return (*base, cfg.semi_symbol)
+    return base
 
 
 def _parse_utc(value: Any) -> datetime:
@@ -466,6 +508,16 @@ def _pearson_corr(xs: Sequence[float], ys: Sequence[float]) -> float | None:
         return 0.0
     cov = sum((x - mx) * (y - my) for x, y in zip(xs, ys, strict=True))
     return max(-1.0, min(1.0, cov / denom))
+
+
+def _clipped_eq_corr(xs: Sequence[float], ys: Sequence[float]) -> float | None:
+    """Strictly causal Pearson correlation clipped to `[0.35, 0.98]`, or `None` if `< 30` obs."""
+    if len(xs) < EQ_CORR_MIN_OBS or len(xs) != len(ys):
+        return None
+    raw = _pearson_corr(xs, ys)
+    if raw is None:
+        return None
+    return max(EQ_CORR_CLIP_LOW, min(EQ_CORR_CLIP_HIGH, raw))
 
 
 def _quantize_budget_v4(combined: Mapping[str, float]) -> dict[str, Decimal]:
@@ -767,13 +819,26 @@ def _compute_v4_raw_targets_from_scores(
     w_china = {k: v * canary_brake for k, v in w_china.items() if v * canary_brake >= 0.01}
     core_budget = float(INVESTED_BUDGET) - w_ibit - sum(w_china.values())
 
-    # 2. Core 4-Pillar Risk Parity + Continuous Trend & Conviction Tilt + Clean AQR SBC
-    core_specs = (
-        ("QQQ.US", cfg.b_qqq),
-        ("SCHD.US", cfg.b_schd),
-        ("GLD.US", cfg.b_gld),
-        ("IEF.US", cfg.b_ief),
-    )
+    # 2. Core 4/5-Pillar Risk Parity + Continuous Trend & Conviction Tilt + Clean AQR SBC
+    semi_sym = cfg.semi_symbol
+    semi_enabled = cfg.b_smh > 0.0 and bool(semi_sym)
+    semi_active = semi_enabled and semi_sym in active_syms
+    core_specs: tuple[tuple[str, float], ...]
+    if semi_enabled:
+        core_specs = (
+            ("QQQ.US", cfg.b_qqq),
+            (semi_sym, cfg.b_smh),
+            ("SCHD.US", cfg.b_schd),
+            ("GLD.US", cfg.b_gld),
+            ("IEF.US", cfg.b_ief),
+        )
+    else:
+        core_specs = (
+            ("QQQ.US", cfg.b_qqq),
+            ("SCHD.US", cfg.b_schd),
+            ("GLD.US", cfg.b_gld),
+            ("IEF.US", cfg.b_ief),
+        )
     raw_u: dict[str, float] = {}
     vols_used: dict[str, float] = {}
     tot_b = 0.0
@@ -796,7 +861,8 @@ def _compute_v4_raw_targets_from_scores(
             rp_vol = 0.65 * sig60 + 0.35 * (d60 * math.sqrt(2.0))
         else:
             rp_vol = sig60
-        sig_eff = max(cfg.vol_floor, min(cfg.vol_cap, rp_vol))
+        eff_vol_cap = cfg.semi_vol_cap if (semi_enabled and sym == semi_sym) else cfg.vol_cap
+        sig_eff = max(cfg.vol_floor, min(eff_vol_cap, rp_vol))
         vols_used[sym] = sig60
 
         ratio_dv = (
@@ -829,19 +895,42 @@ def _compute_v4_raw_targets_from_scores(
 
     avg_breadth = (w_mult_sum / tot_b) if tot_b > 1e-9 else 0.0
 
+    # Causal rolling equity correlation for optional semi pillar vs QQQ / SCHD (D8 fix)
+    eq_corr_scores = scores.get("eq_corr_126", {})
+    rho_semi_qqq_raw = eq_corr_scores.get("QQQ.US") if semi_active else None
+    rho_semi_schd_raw = eq_corr_scores.get("SCHD.US") if semi_active else None
+    rho_semi_qqq = (
+        max(EQ_CORR_CLIP_LOW, min(EQ_CORR_CLIP_HIGH, rho_semi_qqq_raw))
+        if rho_semi_qqq_raw is not None
+        else EQ_CORR_FALLBACK_QQQ
+    )
+    rho_semi_schd = (
+        max(EQ_CORR_CLIP_LOW, min(EQ_CORR_CLIP_HIGH, rho_semi_schd_raw))
+        if rho_semi_schd_raw is not None
+        else EQ_CORR_FALLBACK_SCHD
+    )
+
     # Normalize Risk-Parity weights with conservative ex-ante vol ceiling (rho >= 0)
     core_w: dict[str, float] = {}
+    unit_vol: float | None = None
+    vol_deploy = 0.0
     sum_u = sum(raw_u.values())
     if sum_u > 1e-9:
         norm_w = {sym: u / sum_u for sym, u in raw_u.items()}
         var_est = 0.0
         eq_set = {"QQQ.US", "SCHD.US"}
+        if semi_active:
+            eq_set.add(semi_sym)
         for s1, w1 in norm_w.items():
             v1 = vols_used[s1]
             for s2, w2 in norm_w.items():
                 v2 = vols_used[s2]
                 if s1 == s2:
                     rho = 1.0
+                elif semi_active and {s1, s2} == {semi_sym, "QQQ.US"}:
+                    rho = rho_semi_qqq
+                elif semi_active and {s1, s2} == {semi_sym, "SCHD.US"}:
+                    rho = rho_semi_schd
                 elif s1 in eq_set and s2 in eq_set:
                     rho = 0.70
                 elif (s1 in eq_set and s2 == "IEF.US") or (s2 in eq_set and s1 == "IEF.US"):
@@ -856,10 +945,10 @@ def _compute_v4_raw_targets_from_scores(
         deploy_frac = min(breadth_deploy, vol_deploy) * canary_brake
         target_core_sum = core_budget * max(0.0, min(1.0, deploy_frac))
 
-        # Iterative water-filling under per-asset weight & vol-contribution cap
+        # Iterative water-filling under per-asset weight & vol-contribution cap (up to 5 core pillars)
         rem_budget = target_core_sum
         active_u = dict(raw_u)
-        for _ in range(4):
+        for _ in range(5):
             su = sum(active_u.values())
             if su <= 1e-9 or rem_budget <= 1e-6:
                 break
@@ -962,10 +1051,25 @@ def _compute_v4_raw_targets_from_scores(
     if defensive_slack >= 0.005 and "SHY.US" in active_syms and not shy_in_rate_shock:
         combined["SHY.US"] = combined.get("SHY.US", 0.0) + defensive_slack
 
+    eq_corr_diag: dict[str, Any] = (
+        {
+            "semi_symbol": semi_sym,
+            "window": cfg.eq_corr_window,
+            "QQQ.US": round(rho_semi_qqq, 4),
+            "SCHD.US": round(rho_semi_schd, 4),
+            "qqq_fallback": rho_semi_qqq_raw is None,
+            "schd_fallback": rho_semi_schd_raw is None,
+        }
+        if semi_active
+        else {}
+    )
     meta: dict[str, Any] = {
         "avg_breadth": round(avg_breadth, 4),
         "canary_brake": round(canary_brake, 4),
         "sbc_corr": round(sbc_corr, 4),
+        "eq_corr_126": eq_corr_diag,
+        "unit_vol": round(unit_vol, 6) if unit_vol is not None else None,
+        "vol_deploy": round(vol_deploy, 6),
         "shy_cash_mode": shy_in_rate_shock,
         "zs": zs,
         "ibit": ibit_meta,
@@ -976,8 +1080,17 @@ def _compute_v4_raw_targets_from_scores(
 def _extract_v4_scores_at_date(
     asof_date: date,
     eod_by_symbol: Mapping[str, Sequence[UsBarRecord]],
+    cfg: UsMacroV4Config | None = None,
 ) -> tuple[frozenset[str], dict[str, dict[str, float | None]]]:
-    """Compute strictly causal v4 feature maps for `US_MACRO_ETFS` at `asof_date`."""
+    """Compute strictly causal v4 feature maps for active v4 ETFs at `asof_date`."""
+    eff_cfg = cfg or _DEFAULT_V4_CONFIG
+    eval_syms = _v4_eval_symbols(eff_cfg)
+    semi_sym = eff_cfg.semi_symbol
+    semi_enabled = eff_cfg.b_smh > 0.0 and bool(semi_sym)
+    corr_syms = {"SPY.US", "IEF.US"}
+    if semi_enabled:
+        corr_syms.update((semi_sym, *EQ_CORR_PEERS))
+
     shy_bars = [b for b in eod_by_symbol.get("SHY.US", ()) if b.session <= asof_date]
     if not shy_bars or shy_bars[-1].session != asof_date:
         raise ValueError(f"SHY.US lacks EOD bar on {asof_date}")
@@ -1014,12 +1127,13 @@ def _extract_v4_scores_at_date(
         "ewmac_64_256",
         "sbc_corr_63",
         "sbc_corr_126",
+        "eq_corr_126",
     )
     scores: dict[str, dict[str, float | None]] = {name: {} for name in feat_names}
     active_syms: set[str] = set()
     lr_by_sym: dict[str, dict[date, float]] = {}
 
-    for sym in US_MACRO_ETFS:
+    for sym in eval_syms:
         bars = [b for b in eod_by_symbol.get(sym, ()) if b.session <= asof_date]
         if not bars or bars[-1].session != asof_date:
             continue
@@ -1028,7 +1142,7 @@ def _extract_v4_scores_at_date(
         c = closes[-1]
         n_h = len(closes)
 
-        if sym in {"SPY.US", "IEF.US"}:
+        if sym in corr_syms:
             lr_by_sym[sym] = {
                 bars[i].session: math.log(bars[i].adj_close / bars[i - 1].adj_close)
                 for i in range(1, n_h)
@@ -1119,6 +1233,24 @@ def _extract_v4_scores_at_date(
             else _pearson_corr(spy_lrs, ief_lrs)
         )
 
+    # Causal rolling eq_corr_window Pearson correlation for optional semi pillar vs QQQ / SCHD
+    if semi_enabled and semi_sym in lr_by_sym:
+        lr_semi = lr_by_sym[semi_sym]
+        eq_win = eff_cfg.eq_corr_window
+        for peer in EQ_CORR_PEERS:
+            lr_peer = lr_by_sym.get(peer)
+            if not lr_peer:
+                continue
+            common_eq = sorted(d for d in lr_semi if d in lr_peer)
+            if len(common_eq) >= EQ_CORR_MIN_OBS:
+                sub_d = common_eq[-eq_win:]
+                corr_val = _clipped_eq_corr(
+                    [lr_semi[d] for d in sub_d],
+                    [lr_peer[d] for d in sub_d],
+                )
+                if corr_val is not None:
+                    scores["eq_corr_126"][peer] = corr_val
+
     return frozenset(active_syms), scores
 
 
@@ -1179,10 +1311,13 @@ def compute_us_macro_v4_targets(
 ) -> tuple[dict[str, Decimal], dict[str, Any]]:
     """Compute Track 2 W1 `us_macro_v4_rp_sbc` (Staggered 2W K=2) sleeve weights at `asof_date`."""
     cfg = config or _DEFAULT_V4_CONFIG
-    _, cutoff_utc = us_close_and_cutoff(asof_date)
-    active_syms, scores = _extract_v4_scores_at_date(asof_date, eod_by_symbol)
+    active_syms, scores = _extract_v4_scores_at_date(asof_date, eod_by_symbol, cfg=cfg)
     crypto_timeline = _build_crypto_4f_timeline(crypto_rows)
-    crypto_4f = _latest_crypto_4f(crypto_timeline, cutoff_utc)
+    if crypto_timeline and asof_date >= crypto_timeline[0][0].date() - timedelta(days=1):
+        _, cutoff_utc = us_close_and_cutoff(asof_date)
+        crypto_4f = _latest_crypto_4f(crypto_timeline, cutoff_utc)
+    else:
+        crypto_4f = (None, None, None, None)
 
     fresh_raw, meta = _compute_v4_raw_targets_from_scores(active_syms, scores, crypto_4f, cfg)
     blended_raw, next_tranche_state, cold_start, updated_slot = _apply_staggered_2w_tranches(
@@ -1243,6 +1378,9 @@ def compute_us_macro_v4_targets(
         "avg_breadth": meta["avg_breadth"],
         "canary_brake": meta["canary_brake"],
         "sbc_corr": meta["sbc_corr"],
+        "eq_corr_126": meta["eq_corr_126"],
+        "unit_vol": meta["unit_vol"],
+        "vol_deploy": meta["vol_deploy"],
         "shy_cash_mode": meta["shy_cash_mode"],
         "zs": meta["zs"],
         "ibit": meta["ibit"],
@@ -1265,6 +1403,7 @@ def compute_us_macro_v4_daily_curve(
     end_date: date | None = None,
     config: UsMacroV4Config | None = None,
     oneway_cost_bps: float = 1.0,
+    include_weight_history: bool = False,
 ) -> dict[str, Any]:
     """Reconstruct causal daily NAV and defensive slack for `us_macro_v4_rp_sbc` (T+1 open fills).
 
@@ -1272,6 +1411,13 @@ def compute_us_macro_v4_daily_curve(
     can bootstrap historical sleeve returns and defensive slack without TradeMaster dependencies.
     """
     cfg = config or _DEFAULT_V4_CONFIG
+    eval_syms = _v4_eval_symbols(cfg)
+    semi_sym = cfg.semi_symbol
+    semi_enabled = cfg.b_smh > 0.0 and bool(semi_sym)
+    corr_syms = {"SPY.US", "IEF.US"}
+    if semi_enabled:
+        corr_syms.update((semi_sym, *EQ_CORR_PEERS))
+
     shy_all = sorted(eod_by_symbol.get("SHY.US", ()), key=lambda b: b.session)
     if not shy_all:
         raise ValueError("SHY.US bars are required to compute us_macro_v4 daily curve")
@@ -1299,7 +1445,7 @@ def compute_us_macro_v4_daily_curve(
     emas_by_sym: dict[str, dict[int, list[float]]] = {}
     lr_by_sym: dict[str, dict[date, float]] = {}
 
-    for sym in US_MACRO_ETFS:
+    for sym in eval_syms:
         s_bars = sorted(
             (b for b in eod_by_symbol.get(sym, ()) if b.session <= eff_end),
             key=lambda b: b.session,
@@ -1313,7 +1459,7 @@ def compute_us_macro_v4_daily_curve(
         ewm_v20_by_sym[sym] = _ewm_vol_series(cs, 20)
         ewm_v60_by_sym[sym] = _ewm_vol_series(cs, 60)
         emas_by_sym[sym] = {span: _ewma_series(cs, span) for span in (8, 16, 32, 64, 128, 256)}
-        if sym in {"SPY.US", "IEF.US"}:
+        if sym in corr_syms:
             lr_by_sym[sym] = {
                 s_bars[i].session: math.log(cs[i] / cs[i - 1]) for i in range(1, len(s_bars))
             }
@@ -1340,6 +1486,26 @@ def compute_us_macro_v4_daily_curve(
                 else _pearson_corr(spy_lrs, ief_lrs)
             )
 
+    # Precompute causal rolling equity correlation for optional semi pillar vs QQQ / SCHD
+    eq_corr_maps: dict[str, dict[date, float | None]] = {}
+    if semi_enabled and semi_sym in lr_by_sym:
+        lr_semi = lr_by_sym[semi_sym]
+        eq_win = cfg.eq_corr_window
+        for peer in EQ_CORR_PEERS:
+            lr_peer = lr_by_sym.get(peer)
+            if not lr_peer:
+                continue
+            cmap: dict[date, float | None] = {}
+            semi_lrs: list[float] = []
+            peer_lrs: list[float] = []
+            for d in sorted(lr_semi):
+                if d in lr_peer:
+                    semi_lrs.append(lr_semi[d])
+                    peer_lrs.append(lr_peer[d])
+                    if len(semi_lrs) >= EQ_CORR_MIN_OBS:
+                        cmap[d] = _clipped_eq_corr(semi_lrs[-eq_win:], peer_lrs[-eq_win:])
+            eq_corr_maps[peer] = cmap
+
     crypto_timeline = _build_crypto_4f_timeline(crypto_rows)
     crypto_ptr = 0
     latest_crypto: tuple[float | None, float | None, float | None, float | None] = (
@@ -1362,6 +1528,12 @@ def compute_us_macro_v4_daily_curve(
     out_navs: list[float] = []
     out_rets: list[float] = []
     out_slack: dict[str, float] = {}
+    out_weights: dict[str, dict[str, float]] = {}
+    out_rebal_diags: list[dict[str, Any]] = []
+    last_eq_corr_126: dict[str, Any] = {}
+    total_turnover = 0.0
+    total_cost = 0.0
+    rebal_fill_count = 0
     prev_nav = 1.0
 
     for sess in sessions:
@@ -1394,14 +1566,18 @@ def compute_us_macro_v4_daily_curve(
                     if new_val > 0.0:
                         new_shares[sym] = new_val / px
                 invested_val = sum(new_shares[s] * open_px[s] for s in new_shares if s in open_px)
-                cash = open_eq - invested_val - turnover * cost_rate
+                step_cost = turnover * cost_rate
+                cash = open_eq - invested_val - step_cost
                 shares = new_shares
+                total_turnover += turnover
+                total_cost += step_cost
+                rebal_fill_count += 1
             pending_targets = None
 
         # 2. Mark to market at session close
         close_px: dict[str, float] = {}
         active_syms: set[str] = set()
-        for sym in US_MACRO_ETFS:
+        for sym in eval_syms:
             s_idx = bar_idx_by_sym.get(sym, {}).get(sess)
             if s_idx is not None:
                 active_syms.add(sym)
@@ -1416,15 +1592,32 @@ def compute_us_macro_v4_daily_curve(
         out_navs.append(nav)
         out_rets.append(nav / prev_nav - 1.0 if prev_nav > 0.0 else 0.0)
         out_slack[iso] = slack
+        if include_weight_history:
+            out_weights[iso] = (
+                {
+                    s: (shares[s] * close_px[s] / nav)
+                    for s in sorted(shares)
+                    if s in close_px and shares[s] > 0.0
+                }
+                if nav > 0.0
+                else {}
+            )
         prev_nav = nav
 
         # 3. Evaluate on first session or week-end close
         if (not initialized) or (sess in week_ends):
-            _, cutoff_utc = us_close_and_cutoff(sess)
-            while crypto_ptr < len(crypto_timeline) and crypto_timeline[crypto_ptr][0] <= cutoff_utc:
-                _, ez, cz, nz, iz = crypto_timeline[crypto_ptr]
-                latest_crypto = (ez, cz, nz, iz)
-                crypto_ptr += 1
+            if (
+                crypto_ptr < len(crypto_timeline)
+                and sess >= crypto_timeline[crypto_ptr][0].date() - timedelta(days=1)
+            ):
+                _, cutoff_utc = us_close_and_cutoff(sess)
+                while (
+                    crypto_ptr < len(crypto_timeline)
+                    and crypto_timeline[crypto_ptr][0] <= cutoff_utc
+                ):
+                    _, ez, cz, nz, iz = crypto_timeline[crypto_ptr]
+                    latest_crypto = (ez, cz, nz, iz)
+                    crypto_ptr += 1
 
             shy_idx = bar_idx_by_sym["SHY.US"][sess]
             shy_cs = closes_by_sym["SHY.US"]
@@ -1460,10 +1653,17 @@ def compute_us_macro_v4_daily_curve(
                     "ewmac_64_256",
                     "sbc_corr_63",
                     "sbc_corr_126",
+                    "eq_corr_126",
                 )
             }
             day_scores["sbc_corr_63"]["SPY.US"] = sbc_63_map.get(sess)
             day_scores["sbc_corr_126"]["SPY.US"] = sbc_126_map.get(sess)
+            if semi_enabled and semi_sym in active_syms:
+                for peer in EQ_CORR_PEERS:
+                    if peer in active_syms and peer in eq_corr_maps:
+                        corr_val = eq_corr_maps[peer].get(sess)
+                        if corr_val is not None:
+                            day_scores["eq_corr_126"][peer] = corr_val
 
             for sym in active_syms:
                 idx = bar_idx_by_sym[sym][sess]
@@ -1538,9 +1738,23 @@ def compute_us_macro_v4_daily_curve(
                 day_scores["ewmac_32_128"][sym] = _ew(32, 128, 128)
                 day_scores["ewmac_64_256"][sym] = _ew(64, 256, 200)
 
-            fresh_raw, _ = _compute_v4_raw_targets_from_scores(
+            fresh_raw, day_meta = _compute_v4_raw_targets_from_scores(
                 frozenset(active_syms), day_scores, latest_crypto, cfg
             )
+            last_eq_corr_126 = day_meta["eq_corr_126"]
+            if include_weight_history:
+                out_rebal_diags.append(
+                    {
+                        "session": iso,
+                        "eq_corr_126": day_meta["eq_corr_126"],
+                        "unit_vol": day_meta["unit_vol"],
+                        "vol_deploy": day_meta["vol_deploy"],
+                        "sbc_corr": day_meta["sbc_corr"],
+                        "canary_brake": day_meta["canary_brake"],
+                        "avg_breadth": day_meta["avg_breadth"],
+                        "fresh_targets": dict(fresh_raw),
+                    }
+                )
             blended_raw, tranche_state, _, _ = _apply_staggered_2w_tranches(
                 fresh_raw, tranche_state, staggered_2w=cfg.staggered_2w
             )
@@ -1583,7 +1797,7 @@ def compute_us_macro_v4_daily_curve(
                 pending_targets = targets
                 final_weights = targets
 
-    return {
+    result: dict[str, Any] = {
         "sessions": out_sessions,
         "navs": out_navs,
         "daily_returns": out_rets,
@@ -1591,4 +1805,12 @@ def compute_us_macro_v4_daily_curve(
         "final_weights": final_weights,
         "final_tranche_state": tranche_state,
         "final_active_regime": sorted(active_regime) if active_regime is not None else [],
+        "eq_corr_126": last_eq_corr_126,
     }
+    if include_weight_history:
+        result["daily_weights"] = out_weights
+        result["rebal_diagnostics"] = out_rebal_diags
+        result["total_turnover"] = total_turnover
+        result["total_cost"] = total_cost
+        result["rebal_fill_count"] = rebal_fill_count
+    return result

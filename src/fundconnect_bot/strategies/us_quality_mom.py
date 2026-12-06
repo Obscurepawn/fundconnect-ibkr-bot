@@ -472,17 +472,37 @@ def _waterfill_capped_weights(
     return fixed
 
 
+def _normalize_currency(raw: Any) -> str:
+    """Return stripped uppercase currency code, or empty string when missing/invalid."""
+    if raw is None or (isinstance(raw, float) and math.isnan(raw)):
+        return ""
+    ccy = str(raw).strip().upper()
+    if ccy in {"", "NONE", "NULL", "NAN"}:
+        return ""
+    return ccy
+
+
+def _report_currency(rep: Mapping[str, Any]) -> str:
+    """Extract normalized reporting currency from a parsed SEC filing dict."""
+    raw = rep.get("reported_currency") if "reported_currency" in rep else rep.get("reportedCurrency")
+    return _normalize_currency(raw)
+
+
 def _parse_sec_reports_v2(
     fundamentals_rows: Sequence[Mapping[str, Any]],
 ) -> dict[str, list[dict[str, Any]]]:
-    """Parse strict SEC EDGAR USD Q1..Q4 quarterly filings with conservative PIT availability."""
+    """Parse strict SEC EDGAR Q1..Q4 quarterly filings in any non-empty `reportedCurrency`.
+
+    All `us_sqm_v2` fundamental metrics are dimensionless ratios; uniform currency across
+    each stock's trailing 4Q / 8Q calculation window is enforced in `_compute_pit_ttm_fundamentals`.
+    """
     sec_reports_by_sym: dict[str, list[dict[str, Any]]] = defaultdict(list)
     for r in fundamentals_rows:
         sym = str(r.get("mapped_symbol") or r.get("symbol") or "")
         cik = r.get("cik")
         period = str(r.get("period") or "").upper()
-        ccy = str(r.get("reportedCurrency") or "").upper()
-        if not cik or str(cik).strip() == "" or period not in {"Q1", "Q2", "Q3", "Q4"} or ccy != "USD":
+        ccy = _normalize_currency(r.get("reportedCurrency"))
+        if not cik or str(cik).strip() == "" or period not in {"Q1", "Q2", "Q3", "Q4"} or not ccy:
             continue
         avail_utc, rep_date, _ = parse_sec_available_utc(r)
         sec_reports_by_sym[sym].append(
@@ -491,6 +511,7 @@ def _parse_sec_reports_v2(
                 "quarter": int(period[-1]),
                 "report_date": rep_date,
                 "available_utc": avail_utc,
+                "reported_currency": ccy,
                 "revenue": float(r["revenue"]) if r.get("revenue") is not None else None,
                 "gross_profit": float(r["grossProfit"]) if r.get("grossProfit") is not None else None,
                 "operating_income": (
@@ -546,6 +567,10 @@ def _compute_pit_ttm_fundamentals(
     if age_days > FINANCIAL_TTL_DAYS:
         return out
 
+    cur_ccy = _report_currency(cur_rep)
+    if not cur_ccy:
+        return out
+
     ta = cur_rep["total_assets"]
     eq = cur_rep["total_equity"]
     rev = cur_rep["revenue"]
@@ -556,7 +581,12 @@ def _compute_pit_ttm_fundamentals(
         out["pit_eq_ta_safety"] = eq / ta
 
     last4 = [by_yq[yq] for yq in sorted_yqs[-4:]]
-    if len(last4) == 4 and ta is not None and ta > 0.0:
+    if (
+        len(last4) == 4
+        and all(_report_currency(r) == cur_ccy for r in last4)
+        and ta is not None
+        and ta > 0.0
+    ):
         ttm_rev = sum(r["revenue"] or 0.0 for r in last4)
         ttm_gp = sum(r["gross_profit"] or 0.0 for r in last4)
         ttm_oi = sum(r["operating_income"] or 0.0 for r in last4)
@@ -571,26 +601,31 @@ def _compute_pit_ttm_fundamentals(
         )
 
         tail8 = [by_yq[yq] for yq in sorted_yqs[-8:]]
-        q_margins = [
-            float(r["operating_income"]) / float(r["revenue"])
-            for r in tail8
-            if r["operating_income"] is not None and r["revenue"] is not None and r["revenue"] > 0.0
-        ]
-        if len(q_margins) >= 4:
-            out["pit_margin_stability"] = -statistics.stdev(q_margins)
+        if all(_report_currency(r) == cur_ccy for r in tail8):
+            q_margins = [
+                float(r["operating_income"]) / float(r["revenue"])
+                for r in tail8
+                if r["operating_income"] is not None
+                and r["revenue"] is not None
+                and r["revenue"] > 0.0
+            ]
+            if len(q_margins) >= 4:
+                out["pit_margin_stability"] = -statistics.stdev(q_margins)
 
         prior = by_yq.get((int(cur_rep["fiscal_year"]) - 1, int(cur_rep["quarter"])))
         if len(sorted_yqs) >= 8:
             prev4 = [by_yq[yq] for yq in sorted_yqs[-8:-4]]
-            prev_rev = sum(r["revenue"] or 0.0 for r in prev4)
-            prev_gp = sum(r["gross_profit"] or 0.0 for r in prev4)
-            prev_oi = sum(r["operating_income"] or 0.0 for r in prev4)
-            if prev_gp > 0.0:
-                out["pit_ttm_gp_yoy"] = max(-1.0, min(3.0, ttm_gp / prev_gp - 1.0))
-            if ttm_rev > 0.0 and prev_rev > 0.0:
-                out["pit_ttm_margin_chg"] = (ttm_oi / ttm_rev) - (prev_oi / prev_rev)
+            if all(_report_currency(r) == cur_ccy for r in prev4):
+                prev_rev = sum(r["revenue"] or 0.0 for r in prev4)
+                prev_gp = sum(r["gross_profit"] or 0.0 for r in prev4)
+                prev_oi = sum(r["operating_income"] or 0.0 for r in prev4)
+                if prev_gp > 0.0:
+                    out["pit_ttm_gp_yoy"] = max(-1.0, min(3.0, ttm_gp / prev_gp - 1.0))
+                if ttm_rev > 0.0 and prev_rev > 0.0:
+                    out["pit_ttm_margin_chg"] = (ttm_oi / ttm_rev) - (prev_oi / prev_rev)
         elif (
             prior is not None
+            and _report_currency(prior) == cur_ccy
             and prior["revenue"] is not None
             and prior["revenue"] > 0.0
             and rev is not None
@@ -605,35 +640,83 @@ def _compute_pit_ttm_fundamentals(
     return out
 
 
+def _compute_mom_basket_rets_aligned(
+    active_equities: Sequence[str],
+    closes_by_sym: Mapping[str, Sequence[float]],
+    rets_by_sym: Mapping[str, Sequence[float]],
+    start_t: int,
+    end_t: int,
+    start_idx_by_sym: Mapping[str, int] | None = None,
+) -> list[float | None]:
+    """Compute strictly causal lagged `t-5` top-10 momentum-basket daily returns per index `t`.
+
+    Supports suffix-aligned equities whose local bar index starts at `start_idx_by_sym[sym]`.
+    Returns `None` at indices where no active equity has an observable return yet.
+    """
+    n_steps = max(0, end_t - start_t)
+    if not active_equities or n_steps == 0:
+        return [None] * n_steps
+    offsets = start_idx_by_sym or {}
+    sym_meta = [(s, offsets.get(s, 0), len(rets_by_sym[s])) for s in active_equities]
+    mb_rets: list[float | None] = []
+    for t in range(start_t, end_t):
+        if t >= 126:
+            elig_126 = [(s, lt) for s, s0, n_ret in sym_meta if 126 <= (lt := t - s0) < n_ret]
+            if elig_126:
+                ranked = sorted(
+                    elig_126,
+                    key=lambda item: (
+                        closes_by_sym[item[0]][item[1] - 5]
+                        / closes_by_sym[item[0]][item[1] - 126]
+                        - 1.0
+                    ),
+                    reverse=True,
+                )[:10]
+                mb_rets.append(statistics.fmean(rets_by_sym[s][lt] for s, lt in ranked))
+                continue
+        if t >= 63:
+            elig_63 = [(s, lt) for s, s0, n_ret in sym_meta if 63 <= (lt := t - s0) < n_ret]
+            if elig_63:
+                ranked = sorted(
+                    elig_63,
+                    key=lambda item: (
+                        closes_by_sym[item[0]][item[1] - 5]
+                        / closes_by_sym[item[0]][item[1] - 63]
+                        - 1.0
+                    ),
+                    reverse=True,
+                )[:10]
+                mb_rets.append(statistics.fmean(rets_by_sym[s][lt] for s, lt in ranked))
+                continue
+        elig_0 = [(s, lt) for s, s0, n_ret in sym_meta if 0 <= (lt := t - s0) < n_ret]
+        if elig_0:
+            mb_rets.append(statistics.fmean(rets_by_sym[s][lt] for s, lt in elig_0))
+        else:
+            mb_rets.append(None)
+    return mb_rets
+
+
 def _compute_mom_basket_rets_slice(
     active_equities: Sequence[str],
     closes_by_sym: Mapping[str, Sequence[float]],
     rets_by_sym: Mapping[str, Sequence[float]],
     start_t: int,
     end_t: int,
+    start_idx_by_sym: Mapping[str, int] | None = None,
 ) -> list[float]:
     """Compute strictly causal lagged `t-5` top-10 unmanaged momentum-basket daily returns."""
-    mb_rets: list[float] = []
-    if not active_equities:
-        return mb_rets
-    for t in range(start_t, end_t):
-        if t >= 126:
-            ranked = sorted(
-                active_equities,
-                key=lambda s: closes_by_sym[s][t - 5] / closes_by_sym[s][t - 126] - 1.0,
-                reverse=True,
-            )[:10]
-            mb_rets.append(statistics.fmean(rets_by_sym[s][t] for s in ranked))
-        elif t >= 63:
-            ranked = sorted(
-                active_equities,
-                key=lambda s: closes_by_sym[s][t - 5] / closes_by_sym[s][t - 63] - 1.0,
-                reverse=True,
-            )[:10]
-            mb_rets.append(statistics.fmean(rets_by_sym[s][t] for s in ranked))
-        else:
-            mb_rets.append(statistics.fmean(rets_by_sym[s][t] for s in active_equities))
-    return mb_rets
+    return [
+        r
+        for r in _compute_mom_basket_rets_aligned(
+            active_equities,
+            closes_by_sym,
+            rets_by_sym,
+            start_t,
+            end_t,
+            start_idx_by_sym=start_idx_by_sym,
+        )
+        if r is not None
+    ]
 
 
 def _evaluate_sqm_v2_step(
@@ -1002,6 +1085,189 @@ def _evaluate_sqm_v2_step(
     return quantized, diagnostics
 
 
+@dataclass(frozen=True)
+class _AlignedEquityUniverse:
+    """Equity bars validated as contiguous trailing suffixes of the `SPY.US` session spine."""
+
+    active_equities: list[str]
+    bars_by_sym: dict[str, list[UsBarRecord]]
+    closes_by_sym: dict[str, list[float]]
+    highs_by_sym: dict[str, list[float]]
+    rets_by_sym: dict[str, list[float]]
+    start_idx_by_sym: dict[str, int]
+    suffix_aligned_symbols: list[str]
+    missing_on_asof_symbols: list[str]
+    excluded_alignment_symbols: list[str]
+
+
+def _align_equity_bars_to_sessions(
+    symbols: Sequence[str],
+    eod_by_symbol: Mapping[str, Sequence[UsBarRecord]],
+    hist_dates: Sequence[date],
+) -> _AlignedEquityUniverse:
+    """Align universe equities onto `hist_dates` (shared by live & daily-curve replay).
+
+    - Missing bars or bars ending strictly before `hist_dates[-1]` are skipped and recorded in
+      `missing_on_asof_symbols` (and `excluded_alignment_symbols`).
+    - Bars ending on `hist_dates[-1]` that match a contiguous trailing suffix of `hist_dates`
+      (`bar_dates == hist_dates[-len(bar_dates):]`) are accepted cleanly; strictly shorter
+      suffixes (such as post-start IPOs) are recorded in `suffix_aligned_symbols` with their
+      `start_idx = len(hist_dates) - len(bar_dates)` offset.
+    - Any interior gap, duplicate session, extra non-SPY session, or history longer than
+      `hist_dates` raises `ValueError` identically across live and replay paths.
+    """
+    if not hist_dates:
+        raise ValueError("SPY.US session spine must be non-empty")
+    dates_list = list(hist_dates)
+    n_h = len(dates_list)
+    end_date = dates_list[-1]
+    dates_set = set(dates_list)
+
+    active_equities: list[str] = []
+    bars_by_sym: dict[str, list[UsBarRecord]] = {}
+    closes_by_sym: dict[str, list[float]] = {}
+    highs_by_sym: dict[str, list[float]] = {}
+    rets_by_sym: dict[str, list[float]] = {}
+    start_idx_by_sym: dict[str, int] = {}
+    suffix_aligned: list[str] = []
+    missing_on_asof: list[str] = []
+
+    for sym in symbols:
+        bars = sorted(
+            (b for b in eod_by_symbol.get(sym, ()) if b.session <= end_date),
+            key=lambda b: b.session,
+        )
+        if not bars or bars[-1].session != end_date:
+            missing_on_asof.append(sym)
+            continue
+        bar_dates = [b.session for b in bars]
+        n_b = len(bar_dates)
+        if n_b > n_h or bar_dates != dates_list[n_h - n_b :]:
+            if len(set(bar_dates)) != n_b:
+                detail = "duplicate session dates"
+            elif n_b > n_h:
+                detail = f"{n_b} bars exceed SPY.US history length {n_h}"
+            else:
+                extra = [d for d in bar_dates if d not in dates_set]
+                if extra:
+                    detail = f"non-SPY session {extra[0].isoformat()}"
+                else:
+                    first_idx = dates_list.index(bar_dates[0])
+                    missing = sorted(set(dates_list[first_idx:]) - set(bar_dates))
+                    detail = (
+                        f"missing {len(missing)} interior session(s), first={missing[0].isoformat()}"
+                        if missing
+                        else "non-contiguous session alignment"
+                    )
+            raise ValueError(
+                f"{sym} history sessions do not align with SPY.US through {end_date} ({detail})"
+            )
+
+        start_idx = n_h - n_b
+        if start_idx > 0:
+            suffix_aligned.append(sym)
+        active_equities.append(sym)
+        bars_by_sym[sym] = bars
+        cs = [b.adj_close for b in bars]
+        hs = [b.adj_high if b.adj_high > 0.0 else b.adj_close for b in bars]
+        closes_by_sym[sym] = cs
+        highs_by_sym[sym] = hs
+        rets_by_sym[sym] = [b / a - 1.0 for a, b in itertools.pairwise(cs)]
+        start_idx_by_sym[sym] = start_idx
+
+    sorted_missing = sorted(missing_on_asof)
+    return _AlignedEquityUniverse(
+        active_equities=active_equities,
+        bars_by_sym=bars_by_sym,
+        closes_by_sym=closes_by_sym,
+        highs_by_sym=highs_by_sym,
+        rets_by_sym=rets_by_sym,
+        start_idx_by_sym=start_idx_by_sym,
+        suffix_aligned_symbols=sorted(suffix_aligned),
+        missing_on_asof_symbols=sorted_missing,
+        excluded_alignment_symbols=list(sorted_missing),
+    )
+
+
+def _summarize_sqm_v2_data_health(
+    asof_date: date,
+    close_utc: datetime,
+    active_equities: Sequence[str],
+    pit_eligible_count: int,
+    sec_reports_by_sym: Mapping[str, Sequence[Mapping[str, Any]]],
+    *,
+    suffix_aligned_symbols: Sequence[str],
+    missing_on_asof_symbols: Sequence[str],
+    excluded_alignment_symbols: Sequence[str],
+) -> dict[str, list[str]]:
+    """Build deterministic read-only fundamental staleness & alignment diagnostics."""
+    stale_syms: list[str] = []
+    missing_fund_syms: list[str] = []
+    mixed_ccy_syms: list[str] = []
+
+    for sym in active_equities:
+        vis = [rep for rep in sec_reports_by_sym.get(sym, ()) if rep["available_utc"] < close_utc]
+        if not vis:
+            missing_fund_syms.append(sym)
+            continue
+        by_yq: dict[tuple[int, int], Mapping[str, Any]] = {}
+        for rep in vis:
+            by_yq[(int(rep["fiscal_year"]), int(rep["quarter"]))] = rep
+        sorted_yqs = sorted(by_yq.keys())
+        cur_rep = by_yq[sorted_yqs[-1]]
+        age_days = (asof_date - cur_rep["report_date"]).days
+        if age_days > FINANCIAL_TTL_DAYS:
+            stale_syms.append(sym)
+            continue
+        cur_ccy = _report_currency(cur_rep)
+        last4 = [by_yq[yq] for yq in sorted_yqs[-4:]]
+        if not cur_ccy or (len(last4) == 4 and not all(_report_currency(r) == cur_ccy for r in last4)):
+            mixed_ccy_syms.append(sym)
+
+    stale_sorted = sorted(stale_syms)
+    missing_fund_sorted = sorted(missing_fund_syms)
+    mixed_ccy_sorted = sorted(mixed_ccy_syms)
+    suffix_sorted = sorted(suffix_aligned_symbols)
+    missing_asof_sorted = sorted(missing_on_asof_symbols)
+    excluded_sorted = sorted(excluded_alignment_symbols)
+
+    warnings: list[str] = []
+    if stale_sorted:
+        warnings.append(
+            f"Stale fundamentals (age > {FINANCIAL_TTL_DAYS}d) for {len(stale_sorted)} active "
+            f"equity(ies): {', '.join(stale_sorted)}"
+        )
+    if missing_fund_sorted:
+        warnings.append(
+            f"Missing visible fundamentals for {len(missing_fund_sorted)} active "
+            f"equity(ies): {', '.join(missing_fund_sorted)}"
+        )
+    if mixed_ccy_sorted:
+        warnings.append(
+            f"Mixed reportedCurrency in trailing 4Q window for {len(mixed_ccy_sorted)} active "
+            f"equity(ies): {', '.join(mixed_ccy_sorted)}"
+        )
+    if missing_asof_sorted:
+        warnings.append(
+            f"Missing EOD bar on {asof_date.isoformat()} for {len(missing_asof_sorted)} universe "
+            f"equity(ies): {', '.join(missing_asof_sorted)}"
+        )
+    if len(active_equities) >= 10 and pit_eligible_count < len(active_equities) - 3:
+        warnings.append(
+            f"Low PIT fundamental eligibility: {pit_eligible_count}/{len(active_equities)} active "
+            f"equities passed quality gate (expected >= {len(active_equities) - 3})"
+        )
+
+    return {
+        "stale_fundamentals_symbols": stale_sorted,
+        "missing_fundamentals_symbols": missing_fund_sorted,
+        "suffix_aligned_symbols": suffix_sorted,
+        "missing_on_asof_symbols": missing_asof_sorted,
+        "excluded_alignment_symbols": excluded_sorted,
+        "data_health_warnings": warnings,
+    }
+
+
 def compute_us_sqm_v2_targets(
     asof_date: date,
     eod_by_symbol: Mapping[str, Sequence[UsBarRecord]],
@@ -1034,8 +1300,14 @@ def compute_us_sqm_v2_targets(
 
     close_utc, _ = us_close_and_cutoff(asof_date)
 
-    spy_bars = [b for b in eod_by_symbol["SPY.US"] if b.session <= asof_date]
-    shy_bars = [b for b in eod_by_symbol["SHY.US"] if b.session <= asof_date]
+    spy_bars = sorted(
+        (b for b in eod_by_symbol.get("SPY.US", ()) if b.session <= asof_date),
+        key=lambda b: b.session,
+    )
+    shy_bars = sorted(
+        (b for b in eod_by_symbol.get("SHY.US", ()) if b.session <= asof_date),
+        key=lambda b: b.session,
+    )
     if not spy_bars or spy_bars[-1].session != asof_date:
         raise ValueError(f"SPY.US lacks EOD bar on {asof_date}")
     if not shy_bars or shy_bars[-1].session != asof_date:
@@ -1050,27 +1322,16 @@ def compute_us_sqm_v2_targets(
     spy_rets = [b / a - 1.0 for a, b in itertools.pairwise(spy_closes)]
     shy_rets = [b / a - 1.0 for a, b in itertools.pairwise(shy_closes)]
 
-    active_equities: list[str] = []
-    closes_by_sym: dict[str, list[float]] = {}
-    highs_by_sym: dict[str, list[float]] = {}
-    rets_by_sym: dict[str, list[float]] = {}
-
-    for sym in US_EQUITY_STOCKS:
-        bars = [b for b in eod_by_symbol.get(sym, ()) if b.session <= asof_date]
-        if not bars or bars[-1].session != asof_date:
-            continue
-        if [b.session for b in bars] != hist_dates:
-            raise ValueError(f"{sym} history sessions do not align with SPY.US through {asof_date}")
-        active_equities.append(sym)
-        cs = [b.adj_close for b in bars]
-        hs = [b.adj_high if b.adj_high > 0.0 else b.adj_close for b in bars]
-        closes_by_sym[sym] = cs
-        highs_by_sym[sym] = hs
-        rets_by_sym[sym] = [b / a - 1.0 for a, b in itertools.pairwise(cs)]
+    aligned = _align_equity_bars_to_sessions(US_EQUITY_STOCKS, eod_by_symbol, hist_dates)
 
     n_r = len(spy_rets)
     mb_slice = _compute_mom_basket_rets_slice(
-        active_equities, closes_by_sym, rets_by_sym, max(0, n_r - 60), n_r
+        aligned.active_equities,
+        aligned.closes_by_sym,
+        aligned.rets_by_sym,
+        max(0, n_r - 60),
+        n_r,
+        start_idx_by_sym=aligned.start_idx_by_sym,
     )
     mb_dv20 = _compute_downside_ret_vol(mb_slice, 20)
     mb_dv60 = _compute_downside_ret_vol(mb_slice, 60)
@@ -1086,12 +1347,12 @@ def compute_us_sqm_v2_targets(
     else:
         eff_held = frozenset()
 
-    return _evaluate_sqm_v2_step(
+    targets, diag = _evaluate_sqm_v2_step(
         asof_date,
-        active_equities,
-        closes_by_sym,
-        highs_by_sym,
-        rets_by_sym,
+        aligned.active_equities,
+        aligned.closes_by_sym,
+        aligned.highs_by_sym,
+        aligned.rets_by_sym,
         spy_rets,
         shy_rets,
         mb_dv20,
@@ -1102,6 +1363,19 @@ def compute_us_sqm_v2_targets(
         actual_sleeve_weights=actual_sleeve_weights,
         cfg=cfg,
     )
+    diag.update(
+        _summarize_sqm_v2_data_health(
+            asof_date,
+            close_utc,
+            aligned.active_equities,
+            int(diag["pit_eligible_count"]),
+            sec_reports_by_sym,
+            suffix_aligned_symbols=aligned.suffix_aligned_symbols,
+            missing_on_asof_symbols=aligned.missing_on_asof_symbols,
+            excluded_alignment_symbols=aligned.excluded_alignment_symbols,
+        )
+    )
+    return targets, diag
 
 
 def compute_us_sqm_v2_daily_curve(
@@ -1123,6 +1397,8 @@ def compute_us_sqm_v2_daily_curve(
     eff_end = end_date if end_date is not None else spy_all[-1].session
     spy_cut = [b for b in spy_all if b.session <= eff_end]
     shy_cut = [b for b in shy_all if b.session <= eff_end]
+    if not spy_cut:
+        raise ValueError(f"No SPY.US sessions on or before {eff_end}")
     all_dates = [b.session for b in spy_cut]
     if [b.session for b in shy_cut] != all_dates:
         raise ValueError("SHY.US sessions do not align with SPY.US")
@@ -1145,28 +1421,29 @@ def compute_us_sqm_v2_daily_curve(
     spy_rets_all = [b / a - 1.0 for a, b in itertools.pairwise(spy_closes)]
     shy_rets_all = [b / a - 1.0 for a, b in itertools.pairwise(shy_closes)]
 
-    active_equities: list[str] = []
-    bars_by_sym: dict[str, list[UsBarRecord]] = {"SPY.US": spy_cut, "SHY.US": shy_cut}
-    closes_all: dict[str, list[float]] = {"SPY.US": spy_closes, "SHY.US": shy_closes}
-    highs_all: dict[str, list[float]] = {}
-    rets_all: dict[str, list[float]] = {}
+    aligned = _align_equity_bars_to_sessions(US_EQUITY_STOCKS, eod_by_symbol, all_dates)
+    active_equities = aligned.active_equities
+    bars_by_sym: dict[str, list[UsBarRecord]] = {
+        "SPY.US": spy_cut,
+        "SHY.US": shy_cut,
+        **aligned.bars_by_sym,
+    }
+    closes_all: dict[str, list[float]] = {
+        "SPY.US": spy_closes,
+        "SHY.US": shy_closes,
+        **aligned.closes_by_sym,
+    }
+    highs_all = aligned.highs_by_sym
+    rets_all = aligned.rets_by_sym
+    start_idx_by_sym = aligned.start_idx_by_sym
 
-    for sym in US_EQUITY_STOCKS:
-        s_bars = sorted(
-            (b for b in eod_by_symbol.get(sym, ()) if b.session <= eff_end),
-            key=lambda b: b.session,
-        )
-        if [b.session for b in s_bars] != all_dates:
-            continue
-        active_equities.append(sym)
-        bars_by_sym[sym] = s_bars
-        cs = [b.adj_close for b in s_bars]
-        closes_all[sym] = cs
-        highs_all[sym] = [b.adj_high if b.adj_high > 0.0 else b.adj_close for b in s_bars]
-        rets_all[sym] = [b / a - 1.0 for a, b in itertools.pairwise(cs)]
-
-    mb_rets_all = _compute_mom_basket_rets_slice(
-        active_equities, closes_all, rets_all, 0, len(spy_rets_all)
+    mb_rets_all = _compute_mom_basket_rets_aligned(
+        active_equities,
+        closes_all,
+        rets_all,
+        0,
+        len(spy_rets_all),
+        start_idx_by_sym=start_idx_by_sym,
     )
     sec_reports_by_sym = _parse_sec_reports_v2(fundamentals_rows)
 
@@ -1193,12 +1470,14 @@ def compute_us_sqm_v2_daily_curve(
             for sym in set(shares) | set(pending_targets):
                 s_bars_opt = bars_by_sym.get(sym)
                 if s_bars_opt is not None:
-                    bar = s_bars_opt[idx]
-                    open_px[sym] = (
-                        bar.adj_close * (bar.raw_open / bar.raw_close)
-                        if bar.raw_close > 0.0
-                        else bar.adj_close
-                    )
+                    local_idx = idx - start_idx_by_sym.get(sym, 0)
+                    if 0 <= local_idx < len(s_bars_opt):
+                        bar = s_bars_opt[local_idx]
+                        open_px[sym] = (
+                            bar.adj_close * (bar.raw_open / bar.raw_close)
+                            if bar.raw_close > 0.0
+                            else bar.adj_close
+                        )
             open_eq = cash + sum(shares[s] * open_px[s] for s in shares if s in open_px)
             if open_eq > 0.0:
                 new_shares: dict[str, float] = {}
@@ -1221,7 +1500,11 @@ def compute_us_sqm_v2_daily_curve(
             pending_targets = None
 
         # 2. Mark to market at session close
-        nav = cash + sum(shares[s] * closes_all[s][idx] for s in shares if s in closes_all)
+        nav = cash + sum(
+            shares[s] * closes_all[s][idx - start_idx_by_sym.get(s, 0)]
+            for s in shares
+            if s in closes_all and 0 <= idx - start_idx_by_sym.get(s, 0) < len(closes_all[s])
+        )
         shy_mv = shares.get("SHY.US", 0.0) * closes_all["SHY.US"][idx]
         slack = min(1.0, max(0.0, (cash + shy_mv) / nav)) if nav > 0.0 else 1.0
 
@@ -1235,27 +1518,29 @@ def compute_us_sqm_v2_daily_curve(
         # 3. Weekly rebalance at close
         if (not initialized) or (sess in week_ends):
             close_utc, _ = us_close_and_cutoff(sess)
-            n_h = idx + 1
             n_r = idx
-            mb_slice = mb_rets_all[:n_r]
+            mb_slice = [r for r in mb_rets_all[max(0, n_r - 60) : n_r] if r is not None]
             mb_dv20 = _compute_downside_ret_vol(mb_slice, 20)
             mb_dv60 = _compute_downside_ret_vol(mb_slice, 60)
 
             actual_w: dict[str, float] | None = None
             if initialized and nav > 0.0:
                 actual_w = {
-                    s: (shares[s] * closes_all[s][idx]) / nav
+                    s: (shares[s] * closes_all[s][idx - start_idx_by_sym.get(s, 0)]) / nav
                     for s in shares
-                    if shares[s] > 0.0 and s in closes_all
+                    if shares[s] > 0.0
+                    and s in closes_all
+                    and 0 <= idx - start_idx_by_sym.get(s, 0) < len(closes_all[s])
                 }
 
-            step_closes = {s: closes_all[s][:n_h] for s in active_equities}
-            step_highs = {s: highs_all[s][:n_h] for s in active_equities}
-            step_rets = {s: rets_all[s][:n_r] for s in active_equities}
+            step_active = [s for s in active_equities if start_idx_by_sym[s] <= idx]
+            step_closes = {s: closes_all[s][: idx - start_idx_by_sym[s] + 1] for s in step_active}
+            step_highs = {s: highs_all[s][: idx - start_idx_by_sym[s] + 1] for s in step_active}
+            step_rets = {s: rets_all[s][: idx - start_idx_by_sym[s]] for s in step_active}
 
             targets, diag = _evaluate_sqm_v2_step(
                 sess,
-                active_equities,
+                step_active,
                 step_closes,
                 step_highs,
                 step_rets,
@@ -1282,4 +1567,7 @@ def compute_us_sqm_v2_daily_curve(
         "defensive_slack": out_slack,
         "final_weights": final_weights,
         "final_held_stocks": sorted(held_stocks),
+        "suffix_aligned_symbols": aligned.suffix_aligned_symbols,
+        "missing_on_asof_symbols": aligned.missing_on_asof_symbols,
+        "excluded_alignment_symbols": aligned.excluded_alignment_symbols,
     }
